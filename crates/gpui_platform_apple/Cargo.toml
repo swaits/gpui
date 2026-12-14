@@ -22,6 +22,8 @@ test-support = ["gpui/test-support", "headless-renderer"]
 # A renderer that draws scenes into an offscreen texture and reads them back.
 headless-renderer = ["gpui/headless-renderer"]
 runtime_shaders = []
+# wgpu drawing into textures the Metal renderer composites, on its device and queue.
+wgpu = ["dep:gpui_renderer_wgpu", "dep:wgpu"]
 font-kit = ["dep:font-kit", "dep:core-text", "dep:objc2-core-text", "dep:pathfinder_geometry"]
 
 [dependencies]
@@ -80,6 +82,8 @@ parking_lot.workspace = true
 pathfinder_geometry = { workspace = true, optional = true }
 smallvec.workspace = true
 thiserror.workspace = true
+gpui_renderer_wgpu = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true, features = ["metal", "std", "wgsl"] }
 
 [build-dependencies]
 cbindgen.workspace = true

@@ -2296,6 +2296,7 @@ dependencies = [
  "etagere",
  "futures",
  "gpui",
+ "gpui_renderer_wgpu",
  "gpui_util",
  "image",
  "libc",
@@ -2314,6 +2315,7 @@ dependencies = [
  "pathfinder_geometry",
  "smallvec",
  "thiserror 2.0.21",
+ "wgpu",
  "zed-font-kit",
 ]
 
@@ -2493,11 +2495,13 @@ dependencies = [
  "etagere",
  "find-msvc-tools",
  "gpui",
+ "gpui_renderer_wgpu",
  "gpui_util",
  "image",
  "itertools 0.14.0",
  "log",
  "parking_lot",
+ "wgpu",
  "windows",
 ]
 

@@ -5,14 +5,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, GlobalElementId,
+    HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size,
+    TimedTransformation, bounds_tree::BoundsTree,
 };
 use gpui_util::canonical_float_bits;
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
+    any::Any, collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice,
+    time::Duration,
 };
 
 #[expect(missing_docs)]
@@ -46,9 +47,8 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether a native view was painted in the layer, which then can't be
-    /// drawn as one: what was painted after the view has to cover it.
-    has_native_view: bool,
+    /// Whether a native view or GPU canvas separates the layer into ordered parts.
+    requires_paint_order: bool,
 }
 
 #[derive(Default)]
@@ -66,6 +66,7 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    pub gpu_canvases: Vec<GpuCanvas>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
 }
@@ -85,6 +86,7 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.gpu_canvases.clear();
         self.native_views.clear();
         self.animations.clear();
     }
@@ -143,7 +145,7 @@ impl Scene {
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
+            requires_paint_order: false,
         });
         self.paint_operations.push(PaintOperation::StartLayer(None));
     }
@@ -153,7 +155,7 @@ impl Scene {
         // A layer whose primitives fill everything after its start has no
         // nested layers, so replaying it can insert them all with these bounds.
         if let Some(layer) = layer
-            && !layer.has_native_view
+            && !layer.requires_paint_order
             && layer.primitives.as_slice() == [layer.start + 1..self.paint_operations.len()]
         {
             self.paint_operations[layer.start] = PaintOperation::StartLayer(Some(LayerBounds {
@@ -176,8 +178,8 @@ impl Scene {
         if layer.primitives.is_empty() {
             return;
         }
-        if layer.has_native_view {
-            self.insert_layer_around_native_views(layer, paint_operations);
+        if layer.requires_paint_order {
+            self.insert_layer_in_paint_order(layer, paint_operations);
             return;
         }
         let order =
@@ -192,23 +194,15 @@ impl Scene {
         }
     }
 
-    /// Inserts a layer that a native view was painted in.
-    ///
-    /// A layer's primitives share one place in the drawing order, where they
-    /// are drawn by kind and not in the order they were painted. A native
-    /// view erases what is drawn before it, so the layer is inserted in parts:
-    /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views(
-        &mut self,
-        layer: Layer,
-        paint_operations: &[PaintOperation],
-    ) {
+    /// A native view erases preceding content and a GPU canvas can cover it.
+    /// Batch by kind on each side so later overlays stay above either one.
+    fn insert_layer_in_paint_order(&mut self, layer: Layer, paint_operations: &[PaintOperation]) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
             let PaintOperation::Primitive(primitive) = &paint_operations[index] else {
                 continue;
             };
-            if primitive.kind() == PrimitiveKind::NativeView {
+            if primitive.kind().splits_layer() {
                 self.insert_layer_part(&part);
                 part.clear();
                 self.insert_layer_part(&[primitive]);
@@ -257,7 +251,7 @@ impl Scene {
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.requires_paint_order |= kind.splits_layer();
             let index = self.paint_operations.len();
             match layer.primitives.last_mut() {
                 Some(range) if range.end == index => range.end += 1,
@@ -301,6 +295,11 @@ impl Scene {
                 let mut surface = surface.clone();
                 surface.order = order;
                 self.surfaces.push(surface);
+            }
+            Primitive::GpuCanvas(canvas) => {
+                let mut canvas = canvas.clone();
+                canvas.order = order;
+                self.gpu_canvases.push(canvas);
             }
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
                 order,
@@ -404,6 +403,7 @@ impl Scene {
             (sprite.order, sprite.tile.texture_id.index)
         });
         self.surfaces.sort_by_key(|surface| surface.order);
+        self.gpu_canvases.sort_by_key(|canvas| canvas.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
@@ -471,6 +471,8 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            gpu_canvases_start: 0,
+            gpu_canvases_iter: self.gpu_canvases.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
         }
@@ -546,10 +548,15 @@ pub(crate) enum PrimitiveKind {
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    GpuCanvas,
     NativeView,
 }
 
 impl PrimitiveKind {
+    fn splits_layer(self) -> bool {
+        matches!(self, Self::NativeView | Self::GpuCanvas)
+    }
+
     /// We guarantee that overlapping primitives are drawn in paint order.
     /// But, to improve GPU draw batching, the renderer sorts primitives that
     /// share a draw order by kind, then by atlas texture, and only then in
@@ -566,6 +573,7 @@ impl PrimitiveKind {
             | Self::Path
             | Self::Underline
             | Self::Surface
+            | Self::GpuCanvas
             | Self::NativeView) => kind,
         }
     }
@@ -597,6 +605,7 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    GpuCanvas(GpuCanvas),
     NativeView(PaintNativeView),
 }
 
@@ -612,6 +621,7 @@ impl Primitive {
             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
+            Primitive::GpuCanvas(_) => PrimitiveKind::GpuCanvas,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
         }
     }
@@ -626,6 +636,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            Primitive::GpuCanvas(canvas) => &canvas.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
         }
     }
@@ -640,6 +651,7 @@ impl Primitive {
             | Primitive::Underline(_)
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
+            | Primitive::GpuCanvas(_)
             | Primitive::NativeView(_) => TransformationMatrix::unit(),
         }
     }
@@ -660,6 +672,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            Primitive::GpuCanvas(canvas) => &canvas.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
         }
     }
@@ -689,6 +702,8 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    gpu_canvases_start: usize,
+    gpu_canvases_iter: Peekable<slice::Iter<'a, GpuCanvas>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
 }
@@ -726,6 +741,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
+            ),
+            (
+                self.gpu_canvases_iter.peek().map(|canvas| canvas.order),
+                PrimitiveKind::GpuCanvas,
             ),
             (
                 self.native_views_iter
@@ -878,6 +897,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_start = surfaces_end;
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
+            PrimitiveKind::GpuCanvas => {
+                let start = self.gpu_canvases_start;
+                let mut end = start + 1;
+                self.gpu_canvases_iter.next();
+                while self
+                    .gpu_canvases_iter
+                    .next_if(|canvas| (canvas.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    end += 1;
+                }
+                self.gpu_canvases_start = end;
+                Some(PrimitiveBatch::GpuCanvases(start..end))
+            }
             PrimitiveKind::NativeView => {
                 let native_views_start = self.native_views_start;
                 let mut native_views_end = native_views_start + 1;
@@ -926,6 +959,8 @@ pub enum PrimitiveBatch {
         range: Range<usize>,
     },
     Surfaces(Range<usize>),
+    /// A range of [`Scene::gpu_canvases`].
+    GpuCanvases(Range<usize>),
     NativeViews(Range<usize>),
 }
 
@@ -959,6 +994,7 @@ impl PrimitiveBatch {
                 )
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+            Self::GpuCanvases(range) => format!("gpu canvases ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
     }
@@ -1301,6 +1337,57 @@ impl From<PaintSurface> for Primitive {
     }
 }
 
+/// A rectangle the renderer fills by calling `paint` with its own GPU device, then composites
+/// like a sprite: in draw order, clipped by `content_mask`, at `opacity`. See
+/// [`crate::Window::paint_gpu_canvas`].
+#[derive(Clone)]
+pub struct GpuCanvas {
+    /// The canvas's position among the scene's other primitives.
+    pub order: DrawOrder,
+    /// Where the canvas is laid out, before clipping.
+    pub bounds: Bounds<ScaledPixels>,
+    /// The clip applied to the canvas.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// The inherited element opacity the canvas is composited at.
+    pub opacity: f32,
+    /// The window's scale factor when the canvas was painted.
+    pub scale_factor: f32,
+    /// The element that painted the canvas. The renderer keeps the canvas's textures for this
+    /// id while it is painted each frame; the full id path is compared, never only a hash.
+    pub id: GlobalElementId,
+    /// The paint callback, of a type the renderer defines and GPUI does not know. A renderer
+    /// that does not recognise it draws nothing for the canvas.
+    pub paint: Rc<dyn Any>,
+}
+
+impl Debug for GpuCanvas {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            order,
+            bounds,
+            content_mask,
+            opacity,
+            scale_factor,
+            id,
+            paint: _,
+        } = self;
+        f.debug_struct("GpuCanvas")
+            .field("order", order)
+            .field("bounds", bounds)
+            .field("content_mask", content_mask)
+            .field("opacity", opacity)
+            .field("scale_factor", scale_factor)
+            .field("id", &format_args!("{id}"))
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<GpuCanvas> for Primitive {
+    fn from(canvas: GpuCanvas) -> Self {
+        Primitive::GpuCanvas(canvas)
+    }
+}
+
 /// Where a platform view shows through the scene.
 ///
 /// The view sits beneath the window's rendered content, so the renderer
@@ -1435,7 +1522,7 @@ impl From<PaintedPath> for Primitive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{point, size};
+    use crate::{ElementId, point, size};
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {
@@ -1491,6 +1578,95 @@ mod tests {
                 .collect(),
             scene.native_views.iter().map(|view| view.order).collect(),
         ]
+    }
+
+    fn gpu_canvas(x: f32, id: &str) -> GpuCanvas {
+        GpuCanvas {
+            order: 0,
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            opacity: 0.5,
+            scale_factor: 2.,
+            id: GlobalElementId::new(&[ElementId::Name(id.to_string().into())]),
+            paint: Rc::new(()),
+        }
+    }
+
+    #[test]
+    fn a_gpu_canvas_is_drawn_between_what_was_painted_before_and_after_it() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(gpu_canvas(0., "a"));
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(gpu_canvas(0., "b"));
+        assert_eq!(
+            batch_labels(&mut scene),
+            [
+                "quads (1)",
+                "gpu canvases (1)",
+                "quads (1)",
+                "gpu canvases (1)"
+            ]
+        );
+        let ids: Vec<String> = scene
+            .gpu_canvases
+            .iter()
+            .map(|c| c.id.to_string())
+            .collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert!(scene.gpu_canvases[0].order < scene.gpu_canvases[1].order);
+        assert_eq!(scene.gpu_canvases[1].opacity, 0.5);
+    }
+
+    #[test]
+    fn gpu_canvases_side_by_side_share_a_batch_in_paint_order() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpu_canvas(0., "a"));
+        scene.insert_primitive(gpu_canvas(20., "b"));
+        scene.insert_primitive(quad(40.));
+        assert_eq!(batch_labels(&mut scene), ["quads (1)", "gpu canvases (2)"]);
+        let ids: Vec<String> = scene
+            .gpu_canvases
+            .iter()
+            .map(|c| c.id.to_string())
+            .collect();
+        assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_gpu_canvas_clipped_away_is_not_in_the_scene() {
+        let mut scene = Scene::default();
+        let mut canvas = gpu_canvas(0., "a");
+        canvas.content_mask = ContentMask {
+            bounds: square(50.),
+        };
+        scene.insert_primitive(canvas);
+        assert!(batch_labels(&mut scene).is_empty());
+        assert!(scene.gpu_canvases.is_empty());
+    }
+
+    #[test]
+    fn a_replayed_layer_keeps_its_gpu_canvas_and_clear_drops_it() {
+        let mut previous = Scene::default();
+        previous.push_layer();
+        previous.insert_primitive(quad(0.));
+        previous.insert_primitive(gpu_canvas(0., "a"));
+        previous.insert_primitive(quad(0.));
+        previous.pop_layer();
+        let painted = previous.paint_operations.len();
+        // The second quad must stay on top of the canvas, including during replay.
+        let original = batch_labels(&mut previous);
+        assert_eq!(original, ["quads (1)", "gpu canvases (1)", "quads (1)"]);
+
+        let mut scene = Scene::default();
+        scene.replay(0..painted, &previous);
+        assert_eq!(batch_labels(&mut scene), original);
+        assert!(Rc::ptr_eq(
+            &scene.gpu_canvases[0].paint,
+            &previous.gpu_canvases[0].paint
+        ));
+        scene.clear();
+        assert!(scene.gpu_canvases.is_empty());
     }
 
     #[test]
