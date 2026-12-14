@@ -16,6 +16,7 @@ path = "src/gpui_platform_windows.rs"
 doctest = false
 
 [features]
+wgpu = ["d3d11", "gpui_renderer_d3d11/wgpu"]
 default = ["gpui/default", "d3d11", "windows-manifest"]
 windows-manifest = ["dep:embed-resource"]
 # Without a renderer, the Windows platform can run headless but cannot open windows.
