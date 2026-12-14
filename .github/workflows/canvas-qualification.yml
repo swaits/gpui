@@ -1,0 +1,33 @@
+name: Canvas platform qualification
+on:
+  push:
+    branches: [wgpu-canvas-validation]
+permissions:
+  contents: read
+concurrency:
+  group: canvas-metal
+  cancel-in-progress: true
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - name: Build the desktop canvas and run Metal pixel tests
+        run: |
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          rustup target add x86_64-apple-darwin
+          cargo check --locked -p gpui_platform --features wgpu --examples --target x86_64-apple-darwin
+          cargo test --locked -p gpui_platform_apple --features wgpu,test-support --lib metal_canvas
+          cargo test --locked -p gpui_platform --features wgpu,test-support --test wgpu_canvas --test wgpu_canvas_edges --example wgpu_teapot --example wgpu_triangle --example wgpu_views

@@ -1120,6 +1120,7 @@ impl WaylandWindowStatePtr {
                     }
                 }
             }
+            let mut resized = false;
             {
                 let mut state = self.state.borrow_mut();
 
@@ -1156,7 +1157,7 @@ impl WaylandWindowStatePtr {
                             }
                         }
                     }
-                    let resized = configure.size.is_some_and(|size| size != state.bounds.size);
+                    resized = configure.size.is_some_and(|size| size != state.bounds.size);
                     drop(state);
                     if visibility_changed {
                         self.report_visibility(configure.visibility);
@@ -1198,6 +1199,14 @@ impl WaylandWindowStatePtr {
                 window_geometry.size.height,
             );
 
+            // Apply the new viewport and geometry together. The compositor can
+            // keep the last frame covering the window while we render at full size.
+            if resized
+                && state.viewport.is_some()
+                && state.presentation == PresentationState::Presented
+            {
+                state.surface.commit();
+            }
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             update_window(state);
             if initial_configure {
@@ -1555,10 +1564,6 @@ impl WaylandWindowStatePtr {
             }
             if let Some(scale) = scale {
                 state.scale = scale;
-            }
-            let device_bounds = state.bounds.to_device_pixels(state.scale);
-            if let Some(renderer) = &mut state.renderer {
-                renderer.update_drawable_size(device_bounds.size);
             }
             (state.bounds.size, state.scale)
         };
@@ -2123,6 +2128,8 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
+        // A burst of configures needs one swapchain, sized for the frame we present.
+        renderer.update_drawable_size(state.bounds.to_device_pixels(state.scale).size);
         if renderer.draw(scene) {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
