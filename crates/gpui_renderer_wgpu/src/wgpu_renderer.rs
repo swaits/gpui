@@ -1,9 +1,11 @@
+use crate::wgpu_canvas::canvas_size;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, GpuSpecs, PaintedPath,
+    PolychromeSprite, PrimitiveBatch, ScaledPixels, Scene, Size, TileId,
+    get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -168,6 +170,7 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
+    gpu_canvases: Option<InstanceBinding>,
 }
 
 struct WgpuBindGroupLayouts {
@@ -225,6 +228,7 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
+    canvases: crate::wgpu_canvas::CanvasTargets,
     /// Read by the headless renderer to create its render target.
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     target_format: wgpu::TextureFormat,
@@ -1353,6 +1357,7 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
+            canvases: Default::default(),
             #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
             target_format,
             max_texture_size,
@@ -1463,6 +1468,16 @@ impl WgpuRendererCore {
         );
         self.prepare_texture_bind_groups(scene);
         self.ensure_depth_texture(size);
+        anyhow::ensure!(self.depth_texture.is_some(), "depth texture missing");
+        let mut encoder =
+            self.resources()
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("main_encoder"),
+                });
+        // Every fallible step of the frame is behind us, so each canvas's callback runs exactly
+        // once per frame recorded, and its commands precede the pass that samples its target.
+        self.paint_canvases(scene, &mut encoder);
         let depth_view = &self
             .depth_texture
             .as_ref()
@@ -1472,13 +1487,6 @@ impl WgpuRendererCore {
         // indices in `scene.quads` on both transports, which the quad depths
         // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
-
-        let mut encoder =
-            self.resources()
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("main_encoder"),
-                });
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1609,6 +1617,22 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::GpuCanvases(range) => {
+                        let Some(binding) = &instance_bindings.gpu_canvases else {
+                            continue;
+                        };
+                        for index in range {
+                            let Some(target) = self.canvases.get(&scene.gpu_canvases[index].id)
+                            else {
+                                continue;
+                            };
+                            let instance = binding.first_instance + index as u32;
+                            pass.set_pipeline(&self.resources().pipelines.poly_sprites);
+                            pass.set_bind_group(1, &binding.bind_group, &[]);
+                            pass.set_bind_group(2, &target.bind_group, &[]);
+                            pass.draw(0..4, instance..instance + 1);
+                        }
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -1622,6 +1646,53 @@ impl WgpuRendererCore {
             .queue
             .submit(std::iter::once(encoder.finish()));
         Ok(())
+    }
+
+    /// Calls each GPU canvas's paint into its target, recording on `encoder`.
+    fn paint_canvases(&mut self, scene: &Scene, encoder: &mut wgpu::CommandEncoder) {
+        if scene.gpu_canvases.is_empty() && self.canvases.is_empty() {
+            return;
+        }
+        let mut canvases = std::mem::take(&mut self.canvases);
+        let resources = self.resources();
+        canvases.paint(
+            &scene.gpu_canvases,
+            &resources.device,
+            &resources.queue,
+            encoder,
+            self.max_texture_size,
+            |view| self.create_texture_bind_group("wgpu_canvas_bind_group", view),
+        );
+        self.canvases = canvases;
+    }
+
+    /// The sprites that draw the GPU canvases' targets, one per canvas in scene order.
+    fn canvas_sprites(&self, scene: &Scene) -> Vec<PolychromeSprite> {
+        scene
+            .gpu_canvases
+            .iter()
+            .map(|canvas| PolychromeSprite {
+                order: canvas.order,
+                pad: 0,
+                tile: AtlasTile {
+                    texture_id: AtlasTextureId {
+                        index: 0,
+                        kind: AtlasTextureKind::Polychrome,
+                    },
+                    tile_id: TileId(0),
+                    padding: 0,
+                    bounds: Bounds::new(
+                        Default::default(),
+                        canvas_size(&canvas.bounds, self.max_texture_size),
+                    ),
+                },
+                grayscale: false.into(),
+                opacity: canvas.opacity,
+                bounds: canvas.bounds,
+                content_mask: canvas.content_mask,
+                corner_radii: Default::default(),
+            })
+            .collect()
     }
 
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
@@ -1697,6 +1768,15 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.polychrome_sprites,
             )?,
+            gpu_canvases: if scene.gpu_canvases.is_empty() {
+                None
+            } else {
+                Some(self.write_instance_binding(
+                    "gpu_canvases_bind_group",
+                    instance_offset,
+                    &self.canvas_sprites(scene),
+                )?)
+            },
         })
     }
 
@@ -2913,7 +2993,10 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "bench-support"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "bench-support", feature = "test-support")
+    ))]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         let bounds = Bounds {
             origin: Point {
@@ -3026,6 +3109,331 @@ mod tests {
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(target_texture(&renderer), first);
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    mod gpu_canvas {
+        use super::*;
+        use crate::{CanvasPaintError, WgpuCanvasFrame, paint_wgpu_canvas, wgpu_canvas};
+        use gpui::{ElementId, GlobalElementId, GpuCanvas, IntoElement as _};
+        use std::{any::Any, cell::RefCell, rc::Rc};
+
+        /// What a canvas's callback saw, one entry per call.
+        type Calls = Rc<RefCell<Vec<(Size<DevicePixels>, bool, f32)>>>;
+
+        fn id(name: &'static str) -> GlobalElementId {
+            GlobalElementId::for_test(&[ElementId::Name(name.into())])
+        }
+
+        fn bounds(x: f32, y: f32, size: f32) -> Bounds<ScaledPixels> {
+            Bounds {
+                origin: Point {
+                    x: x.into(),
+                    y: y.into(),
+                },
+                size: Size {
+                    width: size.into(),
+                    height: size.into(),
+                },
+            }
+        }
+
+        /// The paint callback `wgpu_canvas` stores, which clears the target to `color`.
+        fn clearing(color: wgpu::Color, calls: &Calls) -> Rc<dyn Any> {
+            let calls = calls.clone();
+            let element = wgpu_canvas("canvas", move |frame: &mut WgpuCanvasFrame| {
+                calls
+                    .borrow_mut()
+                    .push((frame.size, frame.new_target, frame.scale_factor));
+                let depth = frame.depth_stencil();
+                frame
+                    .encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: frame.target,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(color),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+            });
+            element.into_element().paint_callback()
+        }
+
+        fn canvas(name: &'static str, at: Bounds<ScaledPixels>, paint: &Rc<dyn Any>) -> GpuCanvas {
+            GpuCanvas {
+                order: 0,
+                bounds: at,
+                content_mask: ContentMask { bounds: at },
+                opacity: 1.0,
+                scale_factor: 2.0,
+                id: id(name),
+                paint: paint.clone(),
+            }
+        }
+
+        fn scene(primitives: impl IntoIterator<Item = gpui::Primitive>) -> Scene {
+            let mut scene = Scene::default();
+            for primitive in primitives {
+                scene.insert_primitive(primitive);
+            }
+            scene.finish();
+            scene
+        }
+
+        fn rgb(image: &image::RgbaImage, x: u32, y: u32) -> [u8; 3] {
+            let [r, g, b, _] = image.get_pixel(x, y).0;
+            [r, g, b]
+        }
+
+        const GREEN: wgpu::Color = wgpu::Color::GREEN;
+
+        #[test]
+        fn a_canvas_is_drawn_in_its_bounds_clipped_faded_and_covered_by_later_content()
+        -> anyhow::Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let calls = Calls::default();
+            let paint = clearing(GREEN, &calls);
+
+            let plain = canvas("a", bounds(0., 0., 16.), &paint);
+            let image =
+                renderer.render_scene_to_image(&scene([plain.into()]), device_size(32, 32))?;
+            assert_eq!(rgb(&image, 8, 8), [0, 255, 0]);
+            assert_eq!(rgb(&image, 24, 24), [0, 0, 0], "outside the canvas");
+
+            let mut clipped = canvas("a", bounds(0., 0., 16.), &paint);
+            clipped.content_mask = ContentMask {
+                bounds: bounds(0., 0., 8.),
+            };
+            let image =
+                renderer.render_scene_to_image(&scene([clipped.into()]), device_size(32, 32))?;
+            assert_eq!(rgb(&image, 4, 4), [0, 255, 0]);
+            assert_eq!(
+                rgb(&image, 12, 12),
+                [0, 0, 0],
+                "clipped by the content mask"
+            );
+
+            let mut faded = canvas("a", bounds(0., 0., 16.), &paint);
+            faded.opacity = 0.5;
+            let image =
+                renderer.render_scene_to_image(&scene([faded.into()]), device_size(32, 32))?;
+            let [r, g, b] = rgb(&image, 8, 8);
+            assert!(
+                (r, b) == (0, 0) && (120..=136).contains(&g),
+                "half opacity: {g}"
+            );
+
+            let covered = canvas("a", bounds(0., 0., 16.), &paint);
+            let image = renderer.render_scene_to_image(
+                &scene([
+                    covered.into(),
+                    solid_quad(4.0, 4.0, 4.0, 4.0, gpui::red()).into(),
+                ]),
+                device_size(32, 32),
+            )?;
+            assert_eq!(
+                rgb(&image, 6, 6),
+                [255, 0, 0],
+                "a later quad covers the canvas"
+            );
+            assert_eq!(rgb(&image, 12, 12), [0, 255, 0]);
+
+            let under = canvas("a", bounds(0., 0., 16.), &paint);
+            let image = renderer.render_scene_to_image(
+                &scene([
+                    solid_quad(4.0, 4.0, 4.0, 4.0, gpui::red()).into(),
+                    under.into(),
+                ]),
+                device_size(32, 32),
+            )?;
+            assert_eq!(
+                rgb(&image, 6, 6),
+                [0, 255, 0],
+                "the canvas covers an earlier quad"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn a_canvas_is_painted_once_a_frame_and_its_target_lives_while_it_is_painted()
+        -> anyhow::Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let calls = Calls::default();
+            let paint = clearing(GREEN, &calls);
+            let size = |side| Size {
+                width: DevicePixels(side),
+                height: DevicePixels(side),
+            };
+            let at = |side: f32| scene([canvas("a", bounds(0., 0., side), &paint).into()]);
+
+            renderer.render_scene(&at(16.), device_size(32, 32))?;
+            renderer.render_scene(&at(16.), device_size(32, 32))?;
+            renderer.render_scene(&at(10.), device_size(32, 32))?;
+            assert_eq!(
+                *calls.borrow(),
+                [
+                    (size(16), true, 2.0),
+                    (size(16), false, 2.0),
+                    (size(10), true, 2.0)
+                ]
+            );
+            assert_eq!(renderer.core.canvases.len(), 1);
+
+            renderer.render_scene(&Scene::default(), device_size(32, 32))?;
+            assert_eq!(renderer.core.canvases.len(), 0, "freed when not painted");
+            assert_eq!(calls.borrow().len(), 3);
+
+            renderer.render_scene(&at(10.), device_size(32, 32))?;
+            assert_eq!(calls.borrow().last(), Some(&(size(10), true, 2.0)));
+
+            // One id painted twice in a frame is painted once and drawn at both places.
+            let twice = scene([
+                canvas("a", bounds(0., 0., 8.), &paint).into(),
+                canvas("a", bounds(16., 16., 8.), &paint).into(),
+            ]);
+            calls.borrow_mut().clear();
+            let image = renderer.render_scene_to_image(&twice, device_size(32, 32))?;
+            assert_eq!(calls.borrow().len(), 1);
+            assert_eq!(rgb(&image, 4, 4), [0, 255, 0]);
+            assert_eq!(rgb(&image, 20, 20), [0, 255, 0]);
+
+            // Two ids are two targets, each painted once.
+            let two = scene([
+                canvas("a", bounds(0., 0., 8.), &paint).into(),
+                canvas("b", bounds(16., 16., 8.), &paint).into(),
+            ]);
+            calls.borrow_mut().clear();
+            renderer.render_scene(&two, device_size(32, 32))?;
+            assert_eq!(calls.borrow().len(), 2);
+            assert_eq!(renderer.core.canvases.len(), 2);
+            Ok(())
+        }
+
+        #[test]
+        fn a_frame_that_fails_calls_no_canvas_and_keeps_its_targets() -> anyhow::Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let calls = Calls::default();
+            let paint = clearing(GREEN, &calls);
+            let frame = scene([canvas("a", bounds(0., 0., 8.), &paint).into()]);
+            renderer.render_scene(&frame, device_size(16, 16))?;
+            let too_large = device_size(renderer.core.max_texture_size as i32 + 1, 16);
+            assert!(renderer.render_scene(&frame, too_large).is_err());
+            assert_eq!(calls.borrow().len(), 1);
+            assert_eq!(renderer.core.canvases.len(), 1);
+            Ok(())
+        }
+
+        #[test]
+        fn a_canvas_another_renderer_made_or_too_large_is_skipped() -> anyhow::Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let foreign: Rc<dyn Any> = Rc::new(7_u32);
+            let calls = Calls::default();
+            let paint = clearing(GREEN, &calls);
+            let huge = renderer.core.max_texture_size as f32 + 1.0;
+            let image = renderer.render_scene_to_image(
+                &scene([
+                    canvas("foreign", bounds(0., 0., 8.), &foreign).into(),
+                    canvas("huge", bounds(0., 0., huge), &paint).into(),
+                ]),
+                device_size(16, 16),
+            )?;
+            assert_eq!(rgb(&image, 4, 4), [0, 0, 0]);
+            assert_eq!(renderer.core.canvases.len(), 0);
+            assert!(calls.borrow().is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn the_native_helper_reports_foreign_and_reentrant_canvases() -> anyhow::Result<()> {
+            let renderer = WgpuHeadlessRenderer::new()?;
+            let resources = renderer.core.resources();
+            let (device, queue) = (&resources.device, &resources.queue);
+            let target = device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: 4,
+                        height: 4,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: crate::CANVAS_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+                .create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut depth = None;
+            let foreign: Rc<dyn Any> = Rc::new(());
+            let error = paint_wgpu_canvas(
+                &canvas("x", bounds(0., 0., 4.), &foreign),
+                device,
+                queue,
+                &mut encoder,
+                &target,
+                device_size(4, 4),
+                true,
+                &mut depth,
+            );
+            assert_eq!(error, Err(CanvasPaintError::NotAWgpuCanvas));
+
+            let inner: Rc<RefCell<Option<GpuCanvas>>> = Rc::default();
+            let seen = Rc::new(RefCell::new(None));
+            let paint = {
+                let (inner, seen) = (inner.clone(), seen.clone());
+                wgpu_canvas("x", move |frame: &mut WgpuCanvasFrame| {
+                    let canvas = inner.borrow().clone().expect("set");
+                    let mut depth = None;
+                    *seen.borrow_mut() = Some(paint_wgpu_canvas(
+                        &canvas,
+                        frame.device,
+                        frame.queue,
+                        frame.encoder,
+                        frame.target,
+                        frame.size,
+                        false,
+                        &mut depth,
+                    ));
+                    assert!(frame.depth_stencil() == frame.depth_stencil());
+                })
+                .into_element()
+                .paint_callback()
+            };
+            let canvas = canvas("x", bounds(0., 0., 4.), &paint);
+            *inner.borrow_mut() = Some(canvas.clone());
+            paint_wgpu_canvas(
+                &canvas,
+                device,
+                queue,
+                &mut encoder,
+                &target,
+                device_size(4, 4),
+                true,
+                &mut depth,
+            )?;
+            assert_eq!(*seen.borrow(), Some(Err(CanvasPaintError::AlreadyPainting)));
+            assert!(
+                depth.is_some(),
+                "the depth-stencil slot is filled for reuse"
+            );
+            Ok(())
+        }
     }
 
     #[test]

@@ -817,6 +817,14 @@ impl MetalRenderer {
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
+                // GPU canvas (native dispatch pending): wgpu canvases are drawn by the wgpu
+                // renderer; the Metal renderer leaves their bounds empty.
+                PrimitiveBatch::GpuCanvases(_) => {
+                    static REPORTED: std::sync::Once = std::sync::Once::new();
+                    REPORTED.call_once(|| {
+                        log::error!("GPU canvas: the Metal renderer does not draw GPU canvases yet")
+                    });
+                }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }
