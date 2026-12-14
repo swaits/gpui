@@ -1,10 +1,19 @@
 use crate::metal_atlas::MetalAtlas;
+#[cfg(feature = "wgpu")]
+use crate::{canvas_frame::paint_frame, metal_canvas::MetalCanvas};
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
     AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
     ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
+#[cfg(feature = "wgpu")]
+use gpui::{
+    AtlasTextureKind, AtlasTile, Corners, GlobalElementId, GpuCanvas, PolychromeSprite, TileId,
+    point,
+};
+#[cfg(feature = "wgpu")]
+use gpui_util::collections::FxHashMap;
 #[cfg(any(test, feature = "headless-renderer"))]
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
@@ -147,6 +156,12 @@ pub struct MetalRenderer {
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "headless-renderer"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// wgpu on this renderer's device and queue, made on the first canvas.
+    #[cfg(feature = "wgpu")]
+    canvas_device: Option<crate::metal_canvas::MetalCanvasDevice>,
+    /// The textures of the canvases painted in the last frame, by element id.
+    #[cfg(feature = "wgpu")]
+    canvases: FxHashMap<GlobalElementId, MetalCanvas>,
 }
 
 impl MetalRenderer {
@@ -407,6 +422,10 @@ impl MetalRenderer {
             core_video_texture_cache,
             #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
+            #[cfg(feature = "wgpu")]
+            canvas_device: None,
+            #[cfg(feature = "wgpu")]
+            canvases: FxHashMap::default(),
         })
     }
 
@@ -447,6 +466,203 @@ impl MetalRenderer {
         if let Some(layer) = &self.layer {
             layer.setOpaque(self.opaque && !self.shows_native_views);
         }
+    }
+
+    /// The wgpu device and queue on this renderer's Metal device and command
+    /// queue, made on first use and kept for the renderer's life.
+    #[cfg(feature = "wgpu")]
+    pub fn canvas_device(&mut self) -> Result<&crate::metal_canvas::MetalCanvasDevice> {
+        if self.canvas_device.is_none() {
+            self.canvas_device = Some(crate::metal_canvas::MetalCanvasDevice::new(
+                &self.device,
+                &self.command_queue,
+            )?);
+        }
+        self.canvas_device.as_ref().context("canvas device")
+    }
+
+    /// Paints the scene's canvases and submits them ahead of the frame that samples
+    /// them. A canvas that could not be painted has no texture, so draws nothing.
+    #[cfg(feature = "wgpu")]
+    fn paint_canvases(&mut self, canvases: &[GpuCanvas]) {
+        let result = if canvases.is_empty() {
+            self.canvases.clear();
+            self.canvas_device.as_ref().map_or(Ok(()), |gpu| gpu.poll())
+        } else {
+            self.canvas_device().map(drop).and_then(|()| {
+                let gpu = self.canvas_device.as_ref().context("canvas device")?;
+                let targets = &mut self.canvases;
+                gpu.submit(|encoder| {
+                    paint_frame(targets, canvases, gpu, gpu.device(), gpu.queue(), encoder)
+                })
+            })
+        };
+        if let Err(error) = result {
+            self.canvases.clear();
+            log::error!("painting GPU canvases: {error:#}");
+        }
+    }
+
+    /// Draws a canvas texture over `bounds` with the polychrome sprite pipeline
+    /// and shader: clipped to `content_mask`, rounded by `corner_radii` and
+    /// faded by `opacity`, like an image. The caller sets the batch's viewport
+    /// depth as for every other non-quad batch, which keeps painter order.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn draw_canvas(
+        &self,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        bounds: Bounds<ScaledPixels>,
+        content_mask: ContentMask<ScaledPixels>,
+        corner_radii: Corners<ScaledPixels>,
+        opacity: f32,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        let texture_size = size(
+            DevicePixels(texture.width() as i32),
+            DevicePixels(texture.height() as i32),
+        );
+        let sprite = PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Polychrome,
+                },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds {
+                    origin: point(DevicePixels(0), DevicePixels(0)),
+                    size: texture_size,
+                },
+            },
+            grayscale: false.into(),
+            opacity,
+            bounds,
+            content_mask,
+            corner_radii,
+        };
+        command_encoder.setRenderPipelineState(&self.polychrome_sprites_pipeline_state);
+        // SAFETY: Metal copies the sprite and size, which match the shader layouts and
+        // slots; the one instance is index 0. The command buffer retains the texture.
+        unsafe {
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&sprite).cast(),
+                mem::size_of_val(&sprite),
+                SpriteInputIndex::Sprites as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&texture_size).cast(),
+                mem::size_of_val(&texture_size),
+                SpriteInputIndex::AtlasTextureSize as usize,
+            );
+            command_encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&sprite).cast(),
+                mem::size_of_val(&sprite),
+                SpriteInputIndex::Sprites as usize,
+            );
+            command_encoder
+                .setFragmentTexture_atIndex(Some(texture), SpriteInputIndex::AtlasTexture as usize);
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                1,
+                0,
+            );
+        }
+    }
+
+    /// Test support: composites `canvases` in order over a cleared offscreen target
+    /// at one batch depth, commits, and returns the command buffer and target
+    /// without waiting.
+    #[cfg(all(test, feature = "wgpu"))]
+    pub(crate) fn commit_canvases(
+        &mut self,
+        viewport_size: Size<DevicePixels>,
+        canvases: &[(
+            &ProtocolObject<dyn MTLTexture>,
+            Bounds<ScaledPixels>,
+            ContentMask<ScaledPixels>,
+            Corners<ScaledPixels>,
+            f32,
+        )],
+    ) -> Result<(
+        Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        Retained<ProtocolObject<dyn MTLTexture>>,
+    )> {
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: The test passes positive dimensions within device limits.
+        unsafe {
+            descriptor.setWidth(viewport_size.width.0 as usize);
+            descriptor.setHeight(viewport_size.height.0 as usize);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let shared = cfg!(target_os = "ios") || self.is_apple_gpu;
+        descriptor.setStorageMode(if shared {
+            MTLStorageMode::Shared
+        } else {
+            MTLStorageMode::Managed
+        });
+        let target = self
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .context("allocating test target")?;
+        let depth_texture = self.depth_texture_matching(&target)?;
+        let command_buffer = self
+            .command_queue
+            .commandBuffer()
+            .context("creating command buffer")?;
+        let encoder = new_command_encoder_for_texture(
+            &command_buffer,
+            &target,
+            &depth_texture,
+            viewport_size,
+            MTLClearColor {
+                red: 0.,
+                green: 0.,
+                blue: 0.,
+                alpha: 0.,
+            },
+        )?;
+        let depth_scale = quad_depth_scale(0);
+        // SAFETY: As in draw_primitives_to_texture.
+        unsafe {
+            encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&viewport_size).cast(),
+                mem::size_of_val(&viewport_size),
+                GlobalInputIndex::ViewportSize as usize,
+            );
+            encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&depth_scale).cast(),
+                mem::size_of_val(&depth_scale),
+                GlobalInputIndex::DepthScale as usize,
+            );
+        }
+        encoder.setDepthStencilState(Some(&self.depth_test_state));
+        let depth = quad_depth(0, depth_scale) as f64;
+        encoder.setViewport(MTLViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: viewport_size.width.0 as f64,
+            height: viewport_size.height.0 as f64,
+            znear: depth,
+            zfar: depth,
+        });
+        for (texture, bounds, mask, radii, opacity) in canvases {
+            self.draw_canvas(texture, *bounds, *mask, *radii, *opacity, &encoder);
+        }
+        encoder.endEncoding();
+        if !shared {
+            let blit = command_buffer
+                .blitCommandEncoder()
+                .context("creating blit command encoder")?;
+            blit.synchronizeResource(ProtocolObject::from_ref(&*target));
+            blit.endEncoding();
+        }
+        command_buffer.commit();
+        Ok((command_buffer, target))
     }
 
     pub fn destroy(&self) {
@@ -535,6 +751,8 @@ impl MetalRenderer {
                 scene.surfaces.len(),
             )
         })?;
+        #[cfg(feature = "wgpu")]
+        self.paint_canvases(&scene.gpu_canvases);
         let mut surface_textures = Vec::new();
         let command_buffer = self.draw_primitives_to_texture(
             scene,
@@ -816,6 +1034,23 @@ impl MetalRenderer {
                 }
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
+                }
+                PrimitiveBatch::GpuCanvases(_range) => {
+                    // Without `wgpu` no callback type exists, so nothing is drawn.
+                    #[cfg(feature = "wgpu")]
+                    for canvas in &scene.gpu_canvases[_range] {
+                        let target = self.canvases.get(&canvas.id);
+                        if let Some(texture) = target.and_then(MetalCanvas::metal_texture) {
+                            self.draw_canvas(
+                                texture,
+                                canvas.bounds,
+                                canvas.content_mask,
+                                Corners::default(),
+                                canvas.opacity,
+                                &command_encoder,
+                            );
+                        }
+                    }
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
@@ -1351,6 +1586,11 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
     }
 
     RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
+}
+
+#[cfg(all(test, feature = "wgpu"))]
+pub(crate) fn read_target(texture: &ProtocolObject<dyn MTLTexture>) -> Result<RgbaImage> {
+    read_texture_to_image(texture)
 }
 
 fn build_pipeline_state(

@@ -1,0 +1,74 @@
+name: Canvas platform qualification
+on:
+  push:
+    branches: [wgpu-canvas-validation]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: canvas-run-exe
+  cancel-in-progress: true
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - name: Check the signed-in repository's own release build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 49385739171 --repo swaits/gpui --name gpui-examples-windows-x64
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          Get-FileHash *.exe
+      - name: Exercise desktop on the hosted runner
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public class Probe {
+              [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h,out System.Drawing.Rectangle r);
+              [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h,ref System.Drawing.Point p);
+          }
+          "@
+          $bad=0
+          foreach ($exe in "wgpu_triangle","wgpu_teapot","wgpu_views") {
+            $p=Start-Process ".\$exe.exe" -PassThru -RedirectStandardError "$exe.err" -RedirectStandardOutput "$exe.out"
+            try {
+              Start-Sleep 6
+              $p.Refresh()
+              if ($p.HasExited) {throw "$exe exited $($p.ExitCode)"}
+              $h=$p.MainWindowHandle
+              $r=[Drawing.Rectangle]::Empty
+              $pt=[Drawing.Point]::Empty
+              if (![Probe]::GetClientRect($h,[ref]$r) -or ![Probe]::ClientToScreen($h,[ref]$pt)) {throw "no window"}
+              $b=[Drawing.Bitmap]::new($r.Width,$r.Height)
+              $g=[Drawing.Graphics]::FromImage($b)
+              $g.CopyFromScreen($pt,[Drawing.Point]::Empty,$r.Size)
+              $g.Dispose()
+              $b.Save("$pwd\$exe.png",[Drawing.Imaging.ImageFormat]::Png)
+              $colors=@{}
+              for ($x=40;$x -lt $r.Width-40;$x+=7) {for ($y=110;$y -lt $r.Height-40;$y+=7){$colors[$b.GetPixel($x,$y).ToArgb()]=1}}
+              Write-Host "$exe client=$r distinct samples=$($colors.Count)"
+              $b.Dispose()
+              if ($colors.Count -lt 2) {throw "blank canvas"}
+              $p.CloseMainWindow()
+              if ($p.WaitForExit(5000) -and $p.ExitCode -ne 0) {throw "close failed $($p.ExitCode)"}
+            } catch {Write-Host $_; $bad++} finally {
+              if (!$p.HasExited) {$p.Kill()}
+              Get-Content "$exe.err","$exe.out" | Select-Object -Last 20
+            }
+          }
+          exit $bad
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: hosted-windows
+          path: wgpu_*.png
