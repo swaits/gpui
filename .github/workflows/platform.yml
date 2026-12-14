@@ -66,6 +66,10 @@ jobs:
       - name: Exercise the window and presentation loop
         env:
           BACKEND: ${{ matrix.backend }}
+        run: cargo test --locked -p gpui_platform --features wgpu,test-support --test wgpu_canvas --test wgpu_canvas_edges --example wgpu_teapot
+      - name: Exercise the compositor
+        env:
+          BACKEND: ${{ matrix.backend }}
         run: bash .github/scripts/linux-window-smoke.sh "$BACKEND"
 
   freebsd:
@@ -101,6 +105,7 @@ jobs:
             export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 RUST_BACKTRACE=1
             cat .cargo/ci-config.toml >> .cargo/config.toml
             freebsd-version -ku
+            cargo test --locked -p gpui_platform --features wgpu,test-support --test wgpu_canvas --test wgpu_canvas_edges --example wgpu_teapot
             cargo build --locked -p gpui_platform --no-default-features
             cargo test --locked -p gpui_platform_linux --no-default-features --features x11 --lib
             bash .github/scripts/linux-window-smoke.sh x11
