@@ -1,0 +1,49 @@
+name: Canvas platform qualification
+on:
+  push:
+    branches: [wgpu-canvas-validation]
+permissions:
+  contents: read
+concurrency:
+  group: canvas-win
+  cancel-in-progress: true
+env:
+  CARGO_PROFILE_DEV_DEBUG: "1"
+  CARGO_INCREMENTAL: '0'
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - name: Run a single renderer test with native stack reporting
+        run: |
+          $file="crates/gpui_renderer_d3d11/src/wgpu_interop.rs"
+          $handler=@'
+                  unsafe extern "system" fn trace(p: *const *const u32) -> i32 {
+                      if unsafe { **p } == 0xc0000005 {
+                          static TRACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                          if !TRACED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                              eprintln!("ACCESS VIOLATION {}",std::backtrace::Backtrace::force_capture());
+                          }
+                      }
+                      0
+                  }
+                  unsafe extern "system" {
+                      fn AddVectoredExceptionHandler(first: u32, handler: unsafe extern "system" fn(*const *const u32) -> i32) -> *mut std::ffi::c_void;
+                  }
+                  unsafe { AddVectoredExceptionHandler(1,trace); }
+          '@
+          $src = Get-Content $file -Raw
+          $fn="fn each_frame_shows_its_own_pixels_clipped_in_scene_order() {"
+          $src.Replace($fn, $fn + [Environment]::NewLine + $handler) | Set-Content $file
+          cargo test --locked -p gpui_renderer_d3d11 --features wgpu,test-support --lib each_frame_shows -- --nocapture
+      - name: Test all examples and offscreen frames
+        if: always()
+        run: cargo test --locked -p gpui_platform --features wgpu,test-support --test wgpu_canvas --test wgpu_canvas_edges --example wgpu_teapot --example wgpu_triangle --example wgpu_views -- --test-threads=1 --nocapture

@@ -66,6 +66,10 @@ jobs:
       - name: Exercise the window and presentation loop
         env:
           BACKEND: ${{ matrix.backend }}
+        run: cargo test --locked -p gpui_platform --features wgpu,test-support --test wgpu_canvas --test wgpu_canvas_edges --example wgpu_teapot --example wgpu_triangle --example wgpu_views
+      - name: Exercise the compositor
+        env:
+          BACKEND: ${{ matrix.backend }}
         run: bash .github/scripts/linux-window-smoke.sh "$BACKEND"
 
   freebsd:
@@ -101,6 +105,7 @@ jobs:
             export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 RUST_BACKTRACE=1
             cat .cargo/ci-config.toml >> .cargo/config.toml
             freebsd-version -ku
+            cargo test --locked -p gpui_platform --features wgpu,test-support --test wgpu_canvas --test wgpu_canvas_edges --example wgpu_teapot --example wgpu_triangle --example wgpu_views
             cargo build --locked -p gpui_platform --no-default-features
             cargo test --locked -p gpui_platform_linux --no-default-features --features x11 --lib
             bash .github/scripts/linux-window-smoke.sh x11
@@ -188,7 +193,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libasound2 libatk-bridge2.0-0 libgbm1 libgtk-3-0 libnss3 libvulkan1 \
+            libasound2 libatk-bridge2.0-0 libgbm1 libgtk-3-0 libnss3 libvulkan1 mesa-vulkan-drivers \
             libx11-xcb1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 fonts-noto-color-emoji unzip
           tools="$RUNNER_TEMP/gpui-web-tools"
           mkdir -p "$tools"
@@ -208,7 +213,7 @@ jobs:
       - name: Build atomic Wasm and run browser tests
         run: bash .github/scripts/web-browser-smoke.sh
       - name: Upload browser diagnostics
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: gpui-browser-diagnostics
@@ -217,6 +222,7 @@ jobs:
             target/ci-web/
             crates/gpui_platform_web/examples/hello_web/target/*-test/*/chrome.log
             crates/gpui_platform_web/examples/hello_web/target/canvas-fallback-test/*/input.png
+            crates/gpui_platform_web/examples/hello_web/target/canvas-test/*/*.png
 
   ios-simulator:
     if: inputs.ios

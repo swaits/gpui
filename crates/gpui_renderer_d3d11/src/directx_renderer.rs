@@ -13,6 +13,8 @@ use gpui::{
     PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
     Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
+#[cfg(feature = "wgpu")]
+use gpui::{AtlasTextureKind, AtlasTile, Bounds, Corners, GpuCanvas, Point, TileId};
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
 use windows::Win32::Graphics::Direct3D11::{
@@ -117,6 +119,8 @@ pub struct D3D11Renderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+    #[cfg(feature = "wgpu")]
+    wgpu: crate::wgpu_interop::WgpuInteropState,
 }
 
 /// Direct3D objects
@@ -155,6 +159,9 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    /// The polychrome sprite pipeline with a buffer of its own, one sprite per wgpu canvas.
+    #[cfg(feature = "wgpu")]
+    canvas_sprites: PipelineState<PolychromeSprite>,
 }
 
 struct DirectXGlobalElements {
@@ -283,6 +290,8 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            #[cfg(feature = "wgpu")]
+            wgpu: Default::default(),
         })
     }
 
@@ -431,6 +440,11 @@ impl D3D11Renderer {
             self.direct_composition.take();
             self.devices.take();
         }
+        // The recovered device may be on another adapter: the interop starts again on it.
+        #[cfg(feature = "wgpu")]
+        {
+            self.wgpu = Default::default();
+        }
 
         let devices =
             DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
@@ -483,6 +497,17 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        // Before any D3D11 draw samples them.
+        #[cfg(feature = "wgpu")]
+        {
+            let devices = self.devices.as_ref().context("devices missing")?;
+            self.wgpu.paint(
+                &devices.adapter,
+                &devices.device,
+                &devices.device_context,
+                &scene.gpu_canvases,
+            );
+        }
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(&clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
@@ -546,6 +571,13 @@ impl D3D11Renderer {
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+                #[cfg(feature = "wgpu")]
+                PrimitiveBatch::GpuCanvases(range) => {
+                    self.draw_gpu_canvases(&scene.gpu_canvases[range])
+                }
+                // Canvases need the `wgpu` feature.
+                #[cfg(not(feature = "wgpu"))]
+                PrimitiveBatch::GpuCanvases(_) => Ok(()),
             }
             .with_context(|| {
                 format!(
@@ -970,6 +1002,35 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    /// Draws the canvases painted at the start of this frame, each as one sprite.
+    #[cfg(feature = "wgpu")]
+    fn draw_gpu_canvases(&mut self, canvases: &[GpuCanvas]) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        for canvas in canvases {
+            let Some((view, size)) = self.wgpu.view(&canvas.id) else {
+                continue;
+            };
+            let pipeline = &mut self.pipelines.canvas_sprites;
+            pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &[canvas_sprite(canvas, size)],
+            )?;
+            pipeline.draw_range_with_texture(
+                &devices.device_context,
+                &[Some(view)],
+                self.globals
+                    .batch_params_buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                slice::from_ref(&self.globals.sampler),
+                0,
+                1,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Returns the specifications of the GPU used by this renderer.
     pub fn gpu_specs(&self) -> Result<GpuSpecs> {
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -1138,6 +1199,14 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        #[cfg(feature = "wgpu")]
+        let canvas_sprites = PipelineState::new(
+            device,
+            "wgpu_canvas_sprite_pipeline",
+            ShaderModule::PolychromeSprite,
+            1,
+            create_blend_state(device)?,
+        )?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1150,6 +1219,8 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            #[cfg(feature = "wgpu")]
+            canvas_sprites,
         })
     }
 }
@@ -1684,6 +1755,32 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
     };
     unsafe { device_context.RSSetState(&rasterizer_state) };
     Ok(())
+}
+
+/// A sprite that samples a whole canvas texture of `size` onto the canvas's bounds.
+#[cfg(feature = "wgpu")]
+fn canvas_sprite(canvas: &GpuCanvas, size: Size<DevicePixels>) -> PolychromeSprite {
+    PolychromeSprite {
+        order: canvas.order,
+        pad: 0,
+        tile: AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: AtlasTextureKind::Polychrome,
+            },
+            tile_id: TileId(0),
+            padding: 0,
+            bounds: Bounds {
+                origin: Point::default(),
+                size,
+            },
+        },
+        grayscale: false.into(),
+        opacity: canvas.opacity,
+        bounds: canvas.bounds,
+        content_mask: canvas.content_mask,
+        corner_radii: Corners::default(),
+    }
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
