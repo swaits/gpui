@@ -1,0 +1,30 @@
+name: Canvas platform qualification
+on:
+  push:
+    branches: [wgpu-canvas-validation]
+permissions:
+  contents: read
+concurrency:
+  group: canvas-fix
+  cancel-in-progress: true
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - name: Verify native windows on WARP
+        shell: bash
+        run: |
+          sed -i 's/log::error!/eprintln!/g' crates/gpui_renderer_d3d11/src/wgpu_interop.rs
+          cargo test --locked -p gpui_renderer_d3d11 --features wgpu,test-support --lib -- --nocapture
+          cargo test --locked -p gpui_platform --features wgpu,test-support --test wgpu_canvas --test wgpu_canvas_edges --example wgpu_teapot --example wgpu_triangle --example wgpu_views
