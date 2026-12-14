@@ -5,10 +5,14 @@
 //! owns GPU resources, text rendering, Keychain access, and thermal notifications
 //! while leaving application lifecycle, windowing, and input to each platform backend.
 
+#[cfg(feature = "wgpu")]
+mod canvas_frame;
 mod dispatcher;
 pub mod display_link;
 pub mod keychain;
 mod metal_atlas;
+#[cfg(feature = "wgpu")]
+pub mod metal_canvas;
 pub mod metal_renderer;
 pub mod process_info;
 
