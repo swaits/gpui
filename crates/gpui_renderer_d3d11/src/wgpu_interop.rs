@@ -1,0 +1,650 @@
+//! Opt-in wgpu canvases for the D3D11 renderer (feature `wgpu`).
+//!
+//! The window keeps drawing with D3D11. Before a frame's D3D11 draws, each `wgpu_canvas` in the
+//! scene records its wgpu (DX12) commands once into a texture both APIs share. The polychrome
+//! sprite pipeline then samples it in scene order, so it is clipped, layered and faded like an
+//! image (straight alpha). Nothing is copied and the CPU never waits:
+//!
+//! - The wgpu device is created lazily, on the DXGI adapter whose LUID is the D3D11 device's
+//!   for hardware. Separate DXGI factories may assign WARP different LUIDs.
+//! - Each target is a D3D12 committed resource on a shared heap, wrapped for wgpu and opened in
+//!   D3D11 through one NT handle.
+//! - Two shared fences order the GPU work. `written` is signalled by the DX12 queue after the
+//!   canvas commands and waited on by the D3D11 context before it samples. `read` is signalled by
+//!   the D3D11 context ahead of the next canvas commands, after every earlier sample, and waited
+//!   on by the DX12 queue, so wgpu never overwrites a texture D3D11 still reads.
+//! - Every canvas submission ends with the target in `COMMON` (wgpu's `PRESENT`), the state a
+//!   resource must be in when another API uses it.
+
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::pin,
+    sync::{Arc, OnceLock},
+    task::{Context as TaskContext, Poll, Waker},
+};
+
+use anyhow::{Context as _, Result, anyhow};
+use gpui::{DevicePixels, GlobalElementId, GpuCanvas, ScaledPixels, Size};
+use gpui_renderer_wgpu::{CANVAS_FORMAT, paint_wgpu_canvas};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, GENERIC_ALL, HANDLE, LUID},
+        Graphics::{
+            Direct3D11::{
+                ID3D11Device, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext,
+                ID3D11DeviceContext4, ID3D11Fence, ID3D11ShaderResourceView, ID3D11Texture2D,
+            },
+            Direct3D12::{
+                D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES,
+                D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device, ID3D12DeviceChild, ID3D12Fence,
+                ID3D12Resource,
+            },
+            Dxgi::{
+                Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
+                IDXGIAdapter1,
+            },
+        },
+    },
+    core::Interface,
+};
+
+use wgpu::hal::api::Dx12;
+
+/// A fence created on the DX12 device and opened on the D3D11 device.
+struct SharedFence {
+    d3d12: ID3D12Fence,
+    d3d11: ID3D11Fence,
+}
+
+struct CanvasTarget {
+    size: Size<DevicePixels>,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    srv: ID3D11ShaderResourceView,
+    depth_stencil: Option<wgpu::TextureView>,
+}
+
+/// The wgpu device and the shared textures and fences of one renderer.
+pub(crate) struct WgpuInterop {
+    /// One per canvas painted this frame, keyed by the full element id path.
+    targets: HashMap<GlobalElementId, CanvasTarget>,
+    d3d12: ID3D12Device,
+    d3d11: ID3D11Device1,
+    context: ID3D11DeviceContext4,
+    written: SharedFence,
+    read: SharedFence,
+    written_value: u64,
+    read_value: u64,
+    // Rust drops fields in declaration order. Release imported resources first.
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+}
+
+/// The renderer's interop: created on the first canvas, and never retried after a failure.
+#[derive(Default)]
+pub(crate) enum WgpuInteropState {
+    #[default]
+    Untried,
+    Ready(Box<WgpuInterop>),
+    Failed,
+}
+
+impl WgpuInteropState {
+    /// Paints this frame's canvases, ahead of the D3D11 draws that sample them. The wgpu device
+    /// is created with the first canvas. A failure leaves canvases out rather than stale.
+    pub(crate) fn paint(
+        &mut self,
+        adapter: &IDXGIAdapter1,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        canvases: &[GpuCanvas],
+    ) {
+        if matches!(self, Self::Untried) && !canvases.is_empty() {
+            *self = match WgpuInterop::new(adapter, device, context) {
+                Ok(interop) => Self::Ready(Box::new(interop)),
+                Err(error) => {
+                    log::error!("wgpu canvases are not drawn: {error:#}");
+                    Self::Failed
+                }
+            };
+        }
+        if let Self::Ready(interop) = self
+            && let Err(error) = interop.paint(canvases)
+        {
+            interop.targets.clear();
+            log::error!("wgpu canvases are not drawn this frame: {error:#}");
+        }
+    }
+
+    /// The view and size of the texture painted this frame for `id`.
+    pub(crate) fn view(
+        &self,
+        id: &GlobalElementId,
+    ) -> Option<(ID3D11ShaderResourceView, Size<DevicePixels>)> {
+        let Self::Ready(interop) = self else {
+            return None;
+        };
+        let target = interop.targets.get(id)?;
+        Some((target.srv.clone(), target.size))
+    }
+}
+
+impl WgpuInterop {
+    fn new(
+        adapter: &IDXGIAdapter1,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+    ) -> Result<Self> {
+        // SAFETY: GetDesc1 fills a plain struct from a live adapter.
+        let desc = unsafe { adapter.GetDesc1() }?;
+        // DX12's debug layer is process-wide. Initializing it for another window
+        // can remove a live device. Keep the loader alive for shared COM objects
+        // even after their originating window has closed.
+        static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
+        let instance = INSTANCE.get_or_init(|| {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = wgpu::Backends::DX12;
+            wgpu::Instance::new(descriptor)
+        });
+        let mut adapters = ready(instance.enumerate_adapters(wgpu::Backends::DX12))?;
+        let adapter = adapters
+            .iter()
+            .position(|a| adapter_luid(a) == Some(desc.AdapterLuid))
+            .or_else(|| {
+                // Windows Server can assign the Microsoft software rasterizer
+                // a different LUID per DXGI factory. Never cross hardware adapters.
+                if (desc.VendorId, desc.DeviceId) != (0x1414, 0x8c) {
+                    return None;
+                }
+                adapters.iter().position(|a| {
+                    let info = a.get_info();
+                    info.device_type == wgpu::DeviceType::Cpu
+                        && (info.vendor, info.device) == (desc.VendorId, desc.DeviceId)
+                })
+            })
+            .map(|i| adapters.swap_remove(i))
+            .context("no DX12 adapter matches the D3D11 adapter")?;
+        let (device12, queue) = ready(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("gpui_wgpu_canvas"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))??;
+        // wgpu's default handler panics on a canvas callback's mistake.
+        device12.on_uncaptured_error(Arc::new(|error| log::error!("wgpu canvas: {error}")));
+        // SAFETY: the device is DX12 (only that backend is enabled); the clone is a COM reference.
+        let d3d12 = unsafe { device12.as_hal::<Dx12>() }
+            .context("wgpu device is not DX12")?
+            .raw_device()
+            .clone();
+        let d3d11: ID3D11Device1 = device.cast().context("D3D11.1 is required")?;
+        let device5: ID3D11Device5 = device.cast().context("D3D11.4 fences are required")?;
+        let context: ID3D11DeviceContext4 = context.cast().context("D3D11.4 is required")?;
+        let written = SharedFence::new(&d3d12, &device5)?;
+        let read = SharedFence::new(&d3d12, &device5)?;
+        Ok(Self {
+            device: device12,
+            queue,
+            d3d12,
+            d3d11,
+            context,
+            written,
+            read,
+            written_value: 0,
+            read_value: 0,
+            targets: HashMap::new(),
+        })
+    }
+
+    /// Calls each canvas's paint once (the first, for a repeated id), submits them in one go and
+    /// orders them on the GPU between the last frame's D3D11 reads and this frame's.
+    fn paint(&mut self, canvases: &[GpuCanvas]) -> Result<()> {
+        let mut ids = HashSet::new();
+        let first: Vec<&GpuCanvas> = canvases
+            .iter()
+            .filter(|canvas| ids.insert(&canvas.id))
+            .collect();
+        // Freed at once: each API holds its own reference until its GPU work is done.
+        self.targets.retain(|id, _| ids.contains(id));
+        if !first.is_empty() {
+            self.read_value += 1;
+            // SAFETY: a GPU-side signal on a live fence, after every earlier D3D11 command.
+            // Flush sends it, so the DX12 wait below is never on a signal still held back.
+            unsafe {
+                self.context.Signal(&self.read.d3d11, self.read_value)?;
+                self.context.Flush();
+            }
+            // SAFETY: the queue is DX12; a GPU-side wait ahead of anything submitted from here.
+            unsafe {
+                self.queue
+                    .as_hal::<Dx12>()
+                    .context("wgpu queue is not DX12")?
+                    .as_raw()
+                    .Wait(&self.read.d3d12, self.read_value)
+            }?;
+
+            let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            for canvas in first {
+                if let Err(error) = self.paint_one(canvas, &mut encoder) {
+                    log::error!("wgpu_canvas {}: {error:#}", canvas.id);
+                    self.targets.remove(&canvas.id);
+                }
+            }
+            // PRESENT is D3D12_RESOURCE_STATE_COMMON: what D3D11 may sample a shared resource in.
+            encoder.transition_resources(
+                std::iter::empty(),
+                self.targets.values().map(|target| wgpu::TextureTransition {
+                    texture: &target.texture,
+                    selector: None,
+                    state: wgpu::TextureUses::PRESENT,
+                }),
+            );
+            self.queue.submit([encoder.finish()]);
+            self.written_value += 1;
+            // Signalled on the queue itself, not staged on the submit: it happens even when wgpu
+            // rejects the commands, so the D3D11 wait below always ends.
+            // SAFETY: the queue is DX12; a GPU-side signal on a live fence.
+            unsafe {
+                self.queue
+                    .as_hal::<Dx12>()
+                    .context("wgpu queue is not DX12")?
+                    .as_raw()
+                    .Signal(&self.written.d3d12, self.written_value)
+            }?;
+            // SAFETY: a GPU-side wait on a live fence; the CPU does not block.
+            unsafe { self.context.Wait(&self.written.d3d11, self.written_value) }?;
+            if let Some(error) = ready(scope.pop())? {
+                return Err(anyhow!("wgpu rejected the canvas commands: {error}"));
+            }
+        }
+        // Lets wgpu reclaim finished work, without waiting.
+        if let Err(error) = self.device.poll(wgpu::PollType::Poll) {
+            log::error!("polling the canvas device: {error}");
+        }
+        Ok(())
+    }
+
+    fn paint_one(&mut self, canvas: &GpuCanvas, encoder: &mut wgpu::CommandEncoder) -> Result<()> {
+        let size = canvas_size(
+            canvas.bounds.size,
+            self.device.limits().max_texture_dimension_2d,
+        );
+        let new_target = self
+            .targets
+            .get(&canvas.id)
+            .is_none_or(|target| target.size != size);
+        if new_target {
+            let target = self.create_target(size)?;
+            self.targets.insert(canvas.id.clone(), target);
+        }
+        let target = self.targets.get_mut(&canvas.id).context("canvas target")?;
+        if new_target {
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gpui_wgpu_canvas_clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        paint_wgpu_canvas(
+            canvas,
+            &self.device,
+            &self.queue,
+            encoder,
+            &target.view,
+            size,
+            new_target,
+            &mut target.depth_stencil,
+        )?;
+        Ok(())
+    }
+
+    fn create_target(&self, size: Size<DevicePixels>) -> Result<CanvasTarget> {
+        let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: width as u64,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: the descriptors live across the call; the resource starts in COMMON, which is
+        // what the wgpu wrapper below is told.
+        unsafe {
+            self.d3d12.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_SHARED,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut resource,
+            )
+        }?;
+        let resource = resource.context("CreateCommittedResource returned no resource")?;
+        let handle = SharedHandle::new(&self.d3d12, &resource.cast::<ID3D12DeviceChild>()?)?;
+        // SAFETY: the handle is a live NT handle to a texture on this adapter.
+        let texture11: ID3D11Texture2D = unsafe { self.d3d11.OpenSharedResource1(handle.0) }?;
+        let mut srv = None;
+        // SAFETY: a default view of a live R8G8B8A8_UNORM texture.
+        unsafe {
+            self.d3d11
+                .CreateShaderResourceView(&texture11, None, Some(&mut srv))
+        }?;
+        let srv = srv.context("CreateShaderResourceView returned no view")?;
+
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        // SAFETY: the resource was created on this wgpu device's D3D12 device with exactly this
+        // format, size, one mip and one sample. wgpu holds its own COM reference.
+        let texture = unsafe {
+            let hal = wgpu::hal::dx12::Device::texture_from_raw(
+                resource,
+                CANVAS_FORMAT,
+                wgpu::TextureDimension::D2,
+                extent,
+                1,
+                1,
+                None,
+            );
+            self.device.create_texture_from_hal::<Dx12>(
+                hal,
+                &wgpu::TextureDescriptor {
+                    label: Some("gpui_wgpu_canvas_target"),
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: CANVAS_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                },
+                wgpu::TextureUses::PRESENT,
+                false,
+            )
+        };
+        let view = texture.create_view(&Default::default());
+        drop(texture11);
+        Ok(CanvasTarget {
+            size,
+            texture,
+            view,
+            srv,
+            depth_stencil: None,
+        })
+    }
+}
+
+impl SharedFence {
+    fn new(d3d12: &ID3D12Device, d3d11: &ID3D11Device5) -> Result<Self> {
+        // SAFETY: a new shared fence on a live device.
+        let fence: ID3D12Fence = unsafe { d3d12.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }?;
+        let handle = SharedHandle::new(d3d12, &fence.cast::<ID3D12DeviceChild>()?)?;
+        // SAFETY: the handle is a live NT handle to a fence on this adapter.
+        let mut opened: Option<ID3D11Fence> = None;
+        unsafe { d3d11.OpenSharedFence(handle.0, &mut opened) }?;
+        let opened = opened.context("OpenSharedFence returned no fence")?;
+        Ok(Self {
+            d3d12: fence,
+            d3d11: opened,
+        })
+    }
+}
+
+/// An NT handle, closed when dropped. Opening it takes a reference of its own.
+struct SharedHandle(HANDLE);
+
+impl SharedHandle {
+    fn new(device: &ID3D12Device, object: &ID3D12DeviceChild) -> Result<Self> {
+        // SAFETY: a nameless handle with default security to a live shareable object.
+        let handle = unsafe { device.CreateSharedHandle(object, None, GENERIC_ALL.0, None) }?;
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for SharedHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle was created by CreateSharedHandle and is closed once.
+        unsafe { CloseHandle(self.0) }
+            .unwrap_or_else(|error| log::error!("closing a shared handle: {error}"));
+    }
+}
+
+fn adapter_luid(adapter: &wgpu::Adapter) -> Option<LUID> {
+    // SAFETY: only the DX12 backend is enabled; GetDesc2 fills a plain struct.
+    let hal = unsafe { adapter.as_hal::<Dx12>() }?;
+    unsafe { hal.raw_adapter().GetDesc2() }
+        .ok()
+        .map(|desc| desc.AdapterLuid)
+}
+
+/// The canvas's size in physical pixels, at least 1 and no longer than a texture side can be. A
+/// longer canvas is drawn stretched from the largest texture.
+fn canvas_size(size: Size<ScaledPixels>, max_side: u32) -> Size<DevicePixels> {
+    let side = |length: ScaledPixels| {
+        DevicePixels((length.0.round().max(1.0) as u32).min(max_side) as i32)
+    };
+    Size {
+        width: side(size.width),
+        height: side(size.height),
+    }
+}
+
+/// wgpu-core resolves its adapter and device futures at once; this polls one exactly once.
+fn ready<T>(future: impl Future<Output = T>) -> Result<T> {
+    match pin!(future).poll(&mut TaskContext::from_waker(Waker::noop())) {
+        Poll::Ready(value) => Ok(value),
+        Poll::Pending => Err(anyhow!("wgpu did not resolve a native request at once")),
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use crate::D3D11HeadlessRenderer;
+    use gpui::{
+        AnyElement, AnyWindowHandle, AppContext as _, Context, HeadlessAppContext,
+        InteractiveElement as _, IntoElement, NoopTextSystem, ParentElement as _, Render,
+        Styled as _, Window, div, px, rgb, size,
+    };
+    use gpui_renderer_wgpu::{WgpuCanvas, wgpu_canvas};
+    use std::{cell::Cell, cell::RefCell, rc::Rc};
+
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    /// (width in pixels, new target) of each paint call.
+    type Calls = Rc<RefCell<Vec<(i32, bool)>>>;
+
+    fn canvas(id: &'static str, color: &Rc<Cell<[u8; 4]>>, calls: &Calls) -> WgpuCanvas {
+        let (color, calls) = (color.clone(), calls.clone());
+        wgpu_canvas(id, move |frame| {
+            calls
+                .borrow_mut()
+                .push((frame.size.width.0, frame.new_target));
+            let [r, g, b, a] = color.get().map(|c| f64::from(c) / 255.0);
+            frame
+                .encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: frame.target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+        })
+    }
+
+    struct Root(Box<dyn FnMut() -> AnyElement>);
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .bg(rgb(0x0000ff))
+                .child((self.0)())
+        }
+    }
+
+    /// A 64 pixel window drawn by the D3D11 renderer (WARP on hosted CI).
+    fn open(render: impl FnMut() -> AnyElement + 'static) -> (HeadlessAppContext, AnyWindowHandle) {
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(NoopTextSystem::new()),
+            Arc::new(()),
+            || Ok(Some(Box::new(D3D11HeadlessRenderer::new()?) as _)),
+        );
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(64.), px(64.)), |_, cx| {
+                cx.new(|_| Root(Box::new(render)))
+            })
+            .expect("window")
+            .into();
+        cx.simulate_window_scale_factor_change(window, 1.0);
+        (cx, window)
+    }
+
+    fn frame(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> image::RgbaImage {
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .expect("draw");
+        cx.capture_screenshot(window).expect("screenshot")
+    }
+
+    fn placed(x: f32, y: f32, width: f32, height: f32) -> gpui::Div {
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(width))
+            .h(px(height))
+    }
+
+    #[test]
+    fn each_frame_shows_its_own_pixels_clipped_in_scene_order() {
+        let (color, calls) = (Rc::new(Cell::new([0; 4])), Calls::default());
+        let (c, k) = (color.clone(), calls.clone());
+        let (mut cx, window) = open(move || {
+            let clip = placed(8., 8., 16., 32.).overflow_hidden();
+            div()
+                .child(clip.child(canvas("map", &c, &k).w(px(32.)).h(px(32.))))
+                .child(placed(8., 8., 4., 4.).bg(rgb(0xffffff)))
+                .into_any_element()
+        });
+        for index in 0..24u8 {
+            color.set([index * 10, 255 - index * 10, 40, 255]);
+            let before = calls.borrow().len();
+            let image = frame(&mut cx, window);
+            assert_eq!(calls.borrow().len(), before + 1, "one call a frame");
+            assert_eq!(image.get_pixel(20, 20).0, color.get(), "frame {index}");
+            assert_eq!(image.get_pixel(30, 20).0, BLUE, "clipped away");
+            assert_eq!(image.get_pixel(9, 9).0, WHITE, "drawn over the canvas");
+        }
+    }
+
+    #[test]
+    fn straight_alpha_is_composited_at_the_element_opacity() {
+        let color = Rc::new(Cell::new([255, 0, 0, 128]));
+        let calls = Calls::default();
+        let (mut cx, window) = open(move || {
+            let child = canvas("map", &color, &calls).size_full();
+            placed(8., 8., 32., 32.)
+                .opacity(0.5)
+                .child(child)
+                .into_any_element()
+        });
+        let got = frame(&mut cx, window).get_pixel(20, 20).0;
+        // Red at alpha 128/255 times 0.5 over blue. The background fades nothing: it is outside.
+        for (channel, want) in [64u8, 0, 191].into_iter().enumerate() {
+            assert!(got[channel].abs_diff(want) <= 2, "{got:?}");
+        }
+    }
+
+    #[test]
+    fn targets_follow_the_full_id_size_and_presence() {
+        let color = Rc::new(Cell::new([0, 255, 0, 255]));
+        let (first, second) = (Calls::default(), Calls::default());
+        let width = Rc::new(Cell::new(Some(16.)));
+        let (c, a, b, w) = (color, first.clone(), second.clone(), width.clone());
+        let (mut cx, window) = open(move || {
+            // The same local id under two parents: two canvases.
+            let shown = w.get().map(|width| {
+                placed(0., 0., width, 8.)
+                    .id("a")
+                    .child(canvas("map", &c, &a).size_full())
+            });
+            let other = placed(32., 32., 8., 8.)
+                .id("b")
+                .child(canvas("map", &c, &b).size_full());
+            div().children(shown).child(other).into_any_element()
+        });
+        for shown in [Some(16.), Some(16.), Some(24.), None, Some(24.)] {
+            width.set(shown);
+            let image = frame(&mut cx, window);
+            let at_first = if shown.is_some() {
+                [0, 255, 0, 255]
+            } else {
+                BLUE
+            };
+            assert_eq!(image.get_pixel(4, 4).0, at_first);
+            assert_eq!(image.get_pixel(36, 36).0, [0, 255, 0, 255]);
+        }
+        assert_eq!(
+            *first.borrow(),
+            [(16, true), (16, false), (24, true), (24, true)]
+        );
+        let other: Vec<bool> = second.borrow().iter().map(|(_, new)| *new).collect();
+        assert_eq!(other, [true, false, false, false, false]);
+    }
+
+    #[test]
+    fn sizes_are_kept_within_a_texture() {
+        let size = |w, h| Size {
+            width: ScaledPixels(w),
+            height: ScaledPixels(h),
+        };
+        let pixels = |w, h| Size {
+            width: DevicePixels(w),
+            height: DevicePixels(h),
+        };
+        assert_eq!(canvas_size(size(0.0, -3.0), 8192), pixels(1, 1));
+        assert_eq!(canvas_size(size(100_000.0, 4.6), 8192), pixels(8192, 5));
+    }
+
+    #[test]
+    fn a_pending_request_is_an_error_not_a_wait() {
+        assert!(ready(std::future::pending::<()>()).is_err());
+        assert_eq!(ready(async { 4 }).ok(), Some(4));
+    }
+}
