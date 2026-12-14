@@ -16,6 +16,7 @@ path = "src/gpui_platform_macos.rs"
 doctest = false
 
 [features]
+wgpu = ["gpui_platform_apple/wgpu"]
 default = ["gpui/default"]
 bench-support = ["gpui/bench-support", "headless-renderer", "gpui_platform_apple/bench-support"]
 test-support = ["gpui/test-support", "headless-renderer", "gpui_platform_apple/test-support"]
