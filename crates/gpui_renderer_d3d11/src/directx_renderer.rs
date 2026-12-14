@@ -546,6 +546,15 @@ impl D3D11Renderer {
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+                // GPU canvas (native dispatch pending): wgpu canvases are drawn by the wgpu
+                // renderer; the DirectX renderer leaves their bounds empty.
+                PrimitiveBatch::GpuCanvases(_) => {
+                    static REPORTED: std::sync::Once = std::sync::Once::new();
+                    REPORTED.call_once(|| {
+                        log::error!("GPU canvas: the DirectX renderer does not draw GPU canvases yet")
+                    });
+                    Ok(())
+                }
             }
             .with_context(|| {
                 format!(
