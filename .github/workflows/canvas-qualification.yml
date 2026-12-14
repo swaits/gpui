@@ -1,0 +1,31 @@
+name: Canvas platform qualification
+on:
+  push:
+    branches: [wgpu-canvas-validation]
+permissions:
+  contents: read
+concurrency:
+  group: canvas-exe
+  cancel-in-progress: true
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - name: Build Windows x64 examples
+        run: cargo build --locked --release -p gpui_platform --features wgpu --example wgpu_teapot --example wgpu_triangle --example wgpu_views
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: gpui-examples-windows-x64
+          path: target/release/examples/wgpu_*.exe
+          if-no-files-found: error
