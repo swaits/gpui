@@ -28,6 +28,7 @@ path = "tests/text_input.rs"
 harness = false
 
 [features]
+wgpu = ["gpui_platform_apple/wgpu"]
 runtime_shaders = ["gpui_platform_apple/runtime_shaders"]
 
 
