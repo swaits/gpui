@@ -46,11 +46,15 @@ path = "dynamic_fonts.rs"
 name = "http-client-test"
 path = "http_client_test.rs"
 
+[[bin]]
+name = "canvas-test"
+path = "canvas_test.rs"
+
 [dependencies]
 anyhow = "1"
 futures = "0.3"
 gpui = { path = "../../../gpui" }
-gpui_platform = { path = "../../../gpui_platform" }
+gpui_platform = { path = "../../../gpui_platform", features = ["wgpu"] }
 gpui_util = { path = "../../../gpui_util" }
 gpui_platform_web = { path = "../.." }
 http_client = { path = "../../../http_client", package = "gpui_http_client" }

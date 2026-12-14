@@ -1,0 +1,40 @@
+name: Canvas platform qualification
+on:
+  push:
+    branches: [wgpu-canvas-validation]
+permissions:
+  contents: read
+concurrency:
+  group: canvas-warp
+  cancel-in-progress: true
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - name: Trace desktop graphics initialization and shared resource calls
+        shell: bash
+        env:
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: false
+        run: |
+          cd crates/gpui_renderer_d3d11/src
+          sed -i -e 's/log::error!/eprintln!/g' -e 's/log::info!/eprintln!/g' directx_devices.rs wgpu_interop.rs
+          sed -i '/let instance = wgpu::Instance/i\        eprintln!("DX11 adapter {:?}", luid);
+          /\.find(|adapter| adapter_luid/i\            .inspect(|a| eprintln!("DX12 adapter {:?} {:?}", a.get_info(),adapter_luid(a)))
+          /let (device12, queue)/i\        eprintln!("request device");
+          /let written = SharedFence/i\        eprintln!("create fence");
+          /let handle = SharedHandle/i\        eprintln!("open handle");
+          /self.queue.submit/i\        eprintln!("submit");
+          /let texture = unsafe/i\        eprintln!("import texture");' wgpu_interop.rs
+          cd ../../..
+          cargo test --locked -p gpui_renderer_d3d11 --features wgpu,test-support --lib each_frame_shows -- --nocapture

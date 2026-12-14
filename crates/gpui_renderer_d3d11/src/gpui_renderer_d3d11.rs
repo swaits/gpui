@@ -5,6 +5,8 @@ mod directx_devices;
 mod directx_renderer;
 #[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
+#[cfg(feature = "wgpu")]
+mod wgpu_interop;
 
 use std::sync::{
     Arc,
