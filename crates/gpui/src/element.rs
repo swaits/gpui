@@ -270,6 +270,14 @@ impl GlobalElementId {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl GlobalElementId {
+    /// Makes the id of an element at `ids`, for a test that needs one without a window.
+    pub fn for_test(ids: &[ElementId]) -> Self {
+        Self::new(ids)
+    }
+}
+
 impl Default for GlobalElementId {
     fn default() -> Self {
         Self::new(&[])

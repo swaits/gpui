@@ -63,6 +63,11 @@ jobs:
         env:
           BACKEND: ${{ matrix.backend }}
         run: cargo check --locked -p gpui_platform --no-default-features --features "$BACKEND"
+      - name: Test GPU canvases offscreen
+        run: cargo test --locked -p gpui_platform --no-default-features --features "${{ matrix.backend }},wgpu,test-support" --test wgpu_canvas --test wgpu_canvas_edges --example wgpu_teapot --example wgpu_triangle --example wgpu_views
+      - name: Test the wgpu renderer
+        if: matrix.backend == 'wayland'
+        run: cargo test --locked -p gpui_renderer_wgpu --features test-support --lib
       - name: Exercise the window and presentation loop
         env:
           BACKEND: ${{ matrix.backend }}
@@ -101,6 +106,7 @@ jobs:
             export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 RUST_BACKTRACE=1
             cat .cargo/ci-config.toml >> .cargo/config.toml
             freebsd-version -ku
+            cargo test --locked -p gpui_platform --features wgpu,test-support --test wgpu_canvas --test wgpu_canvas_edges --example wgpu_teapot --example wgpu_triangle --example wgpu_views
             cargo build --locked -p gpui_platform --no-default-features
             cargo test --locked -p gpui_platform_linux --no-default-features --features x11 --lib
             bash .github/scripts/linux-window-smoke.sh x11
@@ -118,6 +124,10 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with: *cache
+      - name: Test shared D3D11 and D3D12 canvas resources
+        run: cargo test --locked -p gpui_renderer_d3d11 --features wgpu,test-support --lib
+      - name: Test GPU canvases offscreen
+        run: cargo test --locked -p gpui_platform --features wgpu,test-support --test wgpu_canvas --test wgpu_canvas_edges --example wgpu_teapot --example wgpu_triangle --example wgpu_views
       - name: Build the window smoke example with MSVC
         shell: pwsh
         run: cargo build --locked -p gpui_platform --no-default-features --example platform_smoke
@@ -188,7 +198,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libasound2 libatk-bridge2.0-0 libgbm1 libgtk-3-0 libnss3 libvulkan1 \
+            libasound2 libatk-bridge2.0-0 libgbm1 libgtk-3-0 libnss3 libvulkan1 xvfb xauth \
             libx11-xcb1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 fonts-noto-color-emoji unzip
           tools="$RUNNER_TEMP/gpui-web-tools"
           mkdir -p "$tools"
@@ -217,6 +227,7 @@ jobs:
             target/ci-web/
             crates/gpui_platform_web/examples/hello_web/target/*-test/*/chrome.log
             crates/gpui_platform_web/examples/hello_web/target/canvas-fallback-test/*/input.png
+            crates/gpui_platform_web/examples/hello_web/target/canvas-test/*/*.png
 
   ios-simulator:
     if: inputs.ios

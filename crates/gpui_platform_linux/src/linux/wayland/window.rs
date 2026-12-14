@@ -96,7 +96,6 @@ struct InProgressConfigure {
     size: Option<Size<Pixels>>,
     fullscreen: bool,
     maximized: bool,
-    resizing: bool,
     visibility: WindowVisibility,
     tiling: Tiling,
 }
@@ -136,9 +135,9 @@ pub(super) struct WaylandWindowState {
     hovered: bool,
     redraw_requested: bool,
     presentation: PresentationState,
+    pending_viewport_commit: bool,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
-    resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -674,7 +673,6 @@ impl WaylandWindowState {
             tiling: Tiling::default(),
             window_bounds: bounds,
             in_progress_configure: None,
-            resize_throttle: false,
             client,
             appearance,
             handle,
@@ -682,6 +680,7 @@ impl WaylandWindowState {
             hovered: false,
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
+            pending_viewport_commit: false,
             pending_frame_callback: None,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
@@ -956,8 +955,7 @@ impl WaylandWindowStatePtr {
 
     pub(crate) fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
         self.frame_loop.set(FrameLoop::Ticking);
-        let mut state = self.state.borrow_mut();
-        state.resize_throttle = false;
+        let state = self.state.borrow();
         // GPUI may throttle this tick without calling draw, so leave the request
         // latched until a draw actually reaches the renderer.
         let force_render = state.redraw_requested;
@@ -1035,6 +1033,17 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn scheduled_frame_fired(&self) {
+        // Cover the new geometry with the last frame while waiting for a
+        // compositor callback or a swapchain resize. No buffer allocation here.
+        {
+            let mut state = self.state.borrow_mut();
+            if std::mem::take(&mut state.pending_viewport_commit) {
+                state.surface.commit();
+                if let Some(backend) = state.surface.backend().upgrade() {
+                    let _ = backend.flush();
+                }
+            }
+        }
         if self.frame_loop.get() == FrameLoop::Scheduled {
             // Stamped when the frame turn starts rather than when it was
             // scheduled, as display-driven signals are on other platforms:
@@ -1120,6 +1129,7 @@ impl WaylandWindowStatePtr {
                     }
                 }
             }
+            let mut resized = false;
             {
                 let mut state = self.state.borrow_mut();
 
@@ -1132,43 +1142,33 @@ impl WaylandWindowStatePtr {
                     state.tiling = configure.tiling;
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
-                    // Limit interactive resizes to once per vblank
-                    let throttled = configure.resizing && state.resize_throttle;
-                    if throttled {
-                        state.surface_state.ack_configure(serial);
-                    } else {
-                        if configure.resizing {
-                            state.resize_throttle = true;
+                    // Commit every requested viewport size. Only the next draw
+                    // reconfigures the GPU surface, using the latest dimensions.
+                    if !configure.fullscreen && !configure.maximized {
+                        if got_unmaximized {
+                            configure.size = Some(state.window_bounds.size);
+                        } else if state.surface_state.xdg_surface().is_some() {
+                            // Only xdg sizes describe window geometry excluding client insets.
+                            configure.size =
+                                compute_outer_size(state.inset(), configure.size, state.tiling);
                         }
-                        if !configure.fullscreen && !configure.maximized {
-                            if got_unmaximized {
-                                configure.size = Some(state.window_bounds.size);
-                            } else if state.surface_state.xdg_surface().is_some() {
-                                // Only xdg sizes describe window geometry excluding client insets.
-                                configure.size =
-                                    compute_outer_size(state.inset(), configure.size, state.tiling);
-                            }
-                            if let Some(size) = configure.size {
-                                state.window_bounds = Bounds {
-                                    origin: Point::default(),
-                                    size,
-                                };
-                            }
+                        if let Some(size) = configure.size {
+                            state.window_bounds = Bounds {
+                                origin: Point::default(),
+                                size,
+                            };
                         }
                     }
-                    let resized = configure.size.is_some_and(|size| size != state.bounds.size);
+                    resized = configure.size.is_some_and(|size| size != state.bounds.size);
                     drop(state);
                     if visibility_changed {
                         self.report_visibility(configure.visibility);
                     }
-                    if !throttled && let Some(size) = configure.size {
+                    if let Some(size) = configure.size {
                         self.resize(size);
                     }
                     if fullscreen_changed {
                         self.notify_resize();
-                    }
-                    if throttled {
-                        return;
                     }
                     // Same-size mode changes skip the resize callback, so report them as a move.
                     if mode_changed && !resized && !fullscreen_changed {
@@ -1180,7 +1180,7 @@ impl WaylandWindowStatePtr {
                     }
                 }
             }
-            let state = self.state.borrow_mut();
+            let mut state = self.state.borrow_mut();
             state.surface_state.ack_configure(serial);
 
             let window_geometry = inset_by_tiling(
@@ -1198,6 +1198,15 @@ impl WaylandWindowStatePtr {
                 window_geometry.size.height,
             );
 
+            // Multiple configures may arrive in a single dispatch. Committing
+            // intermediate sizes here can make the compositor request them again.
+            if resized
+                && state.viewport.is_some()
+                && state.presentation == PresentationState::Presented
+            {
+                state.pending_viewport_commit = true;
+                self.frame_ping.ping();
+            }
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             update_window(state);
             if initial_configure {
@@ -1270,7 +1279,6 @@ impl WaylandWindowStatePtr {
                 let mut tiling = Tiling::default();
                 let mut fullscreen = false;
                 let mut maximized = false;
-                let mut resizing = false;
                 let mut visibility = WindowVisibility::Visible;
 
                 for state in states {
@@ -1281,7 +1289,6 @@ impl WaylandWindowStatePtr {
                         xdg_toplevel::State::Fullscreen => {
                             fullscreen = true;
                         }
-                        xdg_toplevel::State::Resizing => resizing = true,
                         xdg_toplevel::State::Suspended => visibility = WindowVisibility::Hidden,
                         xdg_toplevel::State::TiledTop => {
                             tiling.top = true;
@@ -1310,7 +1317,6 @@ impl WaylandWindowStatePtr {
                     size,
                     fullscreen,
                     maximized,
-                    resizing,
                     visibility,
                     tiling,
                 });
@@ -1383,7 +1389,6 @@ impl WaylandWindowStatePtr {
                     size: Some(size),
                     fullscreen: false,
                     maximized: false,
-                    resizing: false,
                     visibility: WindowVisibility::Visible,
                     tiling: Tiling::default(),
                 });
@@ -1418,7 +1423,6 @@ impl WaylandWindowStatePtr {
                     size,
                     fullscreen: false,
                     maximized: false,
-                    resizing: false,
                     visibility: WindowVisibility::Visible,
                     tiling: Tiling::default(),
                 });
@@ -1556,10 +1560,6 @@ impl WaylandWindowStatePtr {
             if let Some(scale) = scale {
                 state.scale = scale;
             }
-            let device_bounds = state.bounds.to_device_pixels(state.scale);
-            if let Some(renderer) = &mut state.renderer {
-                renderer.update_drawable_size(device_bounds.size);
-            }
             (state.bounds.size, state.scale)
         };
 
@@ -1571,7 +1571,11 @@ impl WaylandWindowStatePtr {
 
         let state = self.state.borrow_mut();
         if let Some(viewport) = &state.viewport {
-            viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            // A zero viewport dimension is a fatal Wayland protocol error.
+            viewport.set_destination(
+                (f32::from(size.width) as i32).max(1),
+                (f32::from(size.height) as i32).max(1),
+            );
         }
         update_window(state);
     }
@@ -2123,6 +2127,9 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
+        state.pending_viewport_commit = false;
+        // A burst of configures needs one swapchain, sized for the frame we present.
+        renderer.update_drawable_size(state.bounds.to_device_pixels(state.scale).size);
         if renderer.draw(scene) {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
