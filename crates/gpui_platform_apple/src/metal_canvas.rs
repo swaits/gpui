@@ -39,6 +39,9 @@ impl MetalCanvasDevice {
     ) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
+            // MTLSimDevice aborts on wgpu's optional indirect command buffer probe.
+            #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            flags: wgpu::InstanceFlags::default() | wgpu::InstanceFlags::STRICT_WEBGPU_COMPLIANCE,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let registry_id = metal_device.registryID();
@@ -58,6 +61,19 @@ impl MetalCanvasDevice {
         // queue, which Metal allows from any thread alongside GPUI's own commits.
         let open = unsafe {
             wgpu::hal::OpenDevice::<hal_metal::Api> {
+                // device_from_raw discards the instance flags. Open the matching adapter
+                // with its advertised limits so strict mode suppresses the probe. The
+                // temporary queue is unused. GPUI's retained queue orders both renderers.
+                #[cfg(all(target_os = "ios", target_abi = "sim"))]
+                device: {
+                    use wgpu::hal::Adapter as _;
+                    adapter
+                        .as_hal::<hal_metal::Api>()
+                        .context("accessing the simulator's Metal adapter")?
+                        .open(features, &limits, &wgpu::MemoryHints::default())?
+                        .device
+                },
+                #[cfg(not(all(target_os = "ios", target_abi = "sim")))]
                 device: hal_metal::Device::device_from_raw(
                     metal_device.retain(),
                     features,
