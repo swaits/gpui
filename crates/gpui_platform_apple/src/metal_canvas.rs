@@ -37,13 +37,32 @@ impl MetalCanvasDevice {
         metal_device: &ProtocolObject<dyn MTLDevice>,
         command_queue: &ProtocolObject<dyn MTLCommandQueue>,
     ) -> Result<Self> {
+        #[cfg(not(all(target_os = "ios", target_abi = "sim")))]
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
-            // MTLSimDevice aborts on wgpu's optional indirect command buffer probe.
-            #[cfg(all(target_os = "ios", target_abi = "sim"))]
-            flags: wgpu::InstanceFlags::default() | wgpu::InstanceFlags::STRICT_WEBGPU_COMPLIANCE,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
+        // MTLSimDevice aborts on Metal's optional indirect command buffer probe.
+        // Apply strict mode only to the Metal backend to suppress that probe.
+        // Enabling it in wgpu-core also filters out downlevel simulator adapters.
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        let instance = {
+            use wgpu::hal::Instance as _;
+            // SAFETY: This is a fresh Metal instance with no borrowed display or
+            // surfaces. Ownership moves directly to wgpu for the same backend.
+            unsafe {
+                let metal = hal_metal::Instance::init(&wgpu::hal::InstanceDescriptor {
+                    name: "GPUI simulator canvas",
+                    flags: wgpu::InstanceFlags::default()
+                        | wgpu::InstanceFlags::STRICT_WEBGPU_COMPLIANCE,
+                    memory_budget_thresholds: Default::default(),
+                    backend_options: Default::default(),
+                    telemetry: None,
+                    display: None,
+                })?;
+                wgpu::Instance::from_hal::<hal_metal::Api>(metal)
+            }
+        };
         let registry_id = metal_device.registryID();
         let adapter =
             futures::executor::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
