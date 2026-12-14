@@ -1,0 +1,335 @@
+//! `wgpu_canvas`: an element drawn with ordinary wgpu on a GPUI-managed device.
+//!
+//! ```ignore
+//! wgpu_canvas("terrain", move |frame| map.draw(frame)).size_full()
+//! ```
+//!
+//! Each frame GPUI hands the closure a [`WgpuCanvasFrame`]: the device, queue and command
+//! encoder of the frame it is rendering, and a target texture the size of the element in
+//! physical pixels. Commands recorded on `frame.encoder` run before GPUI's own pass, without a CPU
+//! round trip. GPUI then draws the target where the element is, clipped, layered and faded
+//! like any other content. The target (and the depth-stencil texture, if asked for) is kept
+//! while the element is painted with the same id and size, and freed when it is not painted.
+
+use gpui::{
+    App, Bounds, DevicePixels, Element, ElementId, GlobalElementId, GpuCanvas, InspectorElementId,
+    LayoutId, Pixels, Refineable as _, ScaledPixels, Size, Style, StyleRefinement, Styled, Window,
+};
+use gpui_util::collections::{FxHashMap, FxHashSet};
+use std::{any::Any, cell::RefCell, rc::Rc};
+
+/// The format of every canvas target. Values written are shown as written: GPUI composites
+/// in display-encoded (non-sRGB) colour. Supply straight alpha, e.g. (1, 0, 0, 0.5) for half-red.
+pub const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The format of [`WgpuCanvasFrame::depth_stencil`].
+pub const CANVAS_DEPTH_STENCIL_FORMAT: wgpu::TextureFormat =
+    wgpu::TextureFormat::Depth24PlusStencil8;
+
+/// One frame of a [`wgpu_canvas`]. Valid only during the paint closure.
+pub struct WgpuCanvasFrame<'a> {
+    /// The wgpu device for this canvas. Rebuild cached resources if it changes.
+    pub device: &'a wgpu::Device,
+    /// The canvas queue. Prefer `encoder` for drawing; use the queue for buffer and texture writes.
+    pub queue: &'a wgpu::Queue,
+    /// The frame's encoder; GPUI submits it, before its own pass reads `target`.
+    pub encoder: &'a mut wgpu::CommandEncoder,
+    /// The element's texture ([`CANVAS_FORMAT`]), `size` physical pixels.
+    pub target: &'a wgpu::TextureView,
+    /// Actual target size in physical pixels. Use this for the viewport and aspect ratio.
+    pub size: Size<DevicePixels>,
+    /// Physical pixels per logical pixel.
+    pub scale_factor: f32,
+    /// True when `target` was just (re)allocated: its contents are cleared, not last frame's.
+    pub new_target: bool,
+    depth_stencil: &'a mut Option<wgpu::TextureView>,
+}
+
+impl WgpuCanvasFrame<'_> {
+    /// A [`CANVAS_DEPTH_STENCIL_FORMAT`] texture the size of `target`, kept with it.
+    pub fn depth_stencil(&mut self) -> wgpu::TextureView {
+        let (device, size) = (self.device, self.size);
+        self.depth_stencil
+            .get_or_insert_with(|| {
+                create_texture(
+                    device,
+                    "wgpu_canvas_depth_stencil",
+                    size,
+                    CANVAS_DEPTH_STENCIL_FORMAT,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT,
+                )
+                .create_view(&Default::default())
+            })
+            .clone()
+    }
+}
+
+/// An element drawn by `paint` with wgpu; see the module docs. `id` must be unique in its parent.
+pub fn wgpu_canvas(
+    id: impl Into<ElementId>,
+    paint: impl FnMut(&mut WgpuCanvasFrame) + 'static,
+) -> WgpuCanvas {
+    WgpuCanvas {
+        id: id.into(),
+        paint: Rc::new(CanvasPaint(RefCell::new(Box::new(paint)))),
+        style: StyleRefinement::default(),
+    }
+}
+
+/// The callback the wgpu renderer finds in a [`GpuCanvas`].
+struct CanvasPaint(RefCell<Box<dyn FnMut(&mut WgpuCanvasFrame)>>);
+
+/// See [`wgpu_canvas`].
+pub struct WgpuCanvas {
+    id: ElementId,
+    paint: Rc<dyn Any>,
+    style: StyleRefinement,
+}
+
+#[cfg(test)]
+impl WgpuCanvas {
+    pub(crate) fn paint_callback(&self) -> Rc<dyn Any> {
+        self.paint.clone()
+    }
+}
+
+impl Styled for WgpuCanvas {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl Element for WgpuCanvas {
+    type RequestLayoutState = Style;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Style) {
+        let mut style = Style::default();
+        style.refine(&self.style);
+        (window.request_layout(style.clone(), [], cx), style)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Style,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        style: &mut Style,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match id {
+            Some(id) => window.paint_gpu_canvas(bounds, id, self.paint.clone(), style, cx),
+            None => log::error!("wgpu_canvas: painted without an element id"),
+        }
+    }
+}
+
+/// Why [`paint_wgpu_canvas`] did not call a canvas's paint callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum CanvasPaintError {
+    /// The canvas was made by another renderer's element, not [`wgpu_canvas`].
+    NotAWgpuCanvas,
+    /// The callback is already running: it painted a canvas from inside its own paint.
+    AlreadyPainting,
+}
+
+impl std::fmt::Display for CanvasPaintError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAWgpuCanvas => "the GPU canvas was not made by wgpu_canvas",
+            Self::AlreadyPainting => "the GPU canvas's paint callback is already running",
+        })
+    }
+}
+
+impl std::error::Error for CanvasPaintError {}
+
+/// Calls `canvas`'s [`wgpu_canvas`] callback once, to draw into `target`. For renderers other
+/// than GPUI's own wgpu renderer that run on a wgpu device and keep their own canvas targets:
+/// `target` must be a [`CANVAS_FORMAT`] texture of `size`, `new_target` says it was just
+/// allocated, and `depth_stencil` is the slot [`WgpuCanvasFrame::depth_stencil`] fills and
+/// reuses, to be kept with `target`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn paint_wgpu_canvas(
+    canvas: &GpuCanvas,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    size: Size<DevicePixels>,
+    new_target: bool,
+    depth_stencil: &mut Option<wgpu::TextureView>,
+) -> Result<(), CanvasPaintError> {
+    let paint = canvas
+        .paint
+        .downcast_ref::<CanvasPaint>()
+        .ok_or(CanvasPaintError::NotAWgpuCanvas)?;
+    let mut paint = paint
+        .0
+        .try_borrow_mut()
+        .map_err(|_| CanvasPaintError::AlreadyPainting)?;
+    paint(&mut WgpuCanvasFrame {
+        device,
+        queue,
+        encoder,
+        target,
+        size,
+        scale_factor: canvas.scale_factor,
+        new_target,
+        depth_stencil,
+    });
+    Ok(())
+}
+
+/// The size in physical pixels of a canvas laid out at `bounds`.
+pub(crate) fn canvas_size(bounds: &Bounds<ScaledPixels>, limit: u32) -> Size<DevicePixels> {
+    Size {
+        width: DevicePixels(bounds.size.width.0.round().max(1.0).min(limit as f32) as i32),
+        height: DevicePixels(bounds.size.height.0.round().max(1.0).min(limit as f32) as i32),
+    }
+}
+
+/// The renderer's textures for canvases, one per element id.
+#[derive(Default)]
+pub(crate) struct CanvasTargets {
+    targets: FxHashMap<GlobalElementId, CanvasTarget>,
+}
+
+pub(crate) struct CanvasTarget {
+    size: Size<DevicePixels>,
+    view: wgpu::TextureView,
+    pub(crate) bind_group: wgpu::BindGroup,
+    depth_stencil: Option<wgpu::TextureView>,
+}
+
+impl CanvasTargets {
+    /// Calls each canvas's paint once into its target, recording on `encoder`, and frees the
+    /// targets of canvases not in `canvases`. A canvas id that appears twice is painted once,
+    /// at its first size, and each occurrence draws that target.
+    pub(crate) fn paint(
+        &mut self,
+        canvases: &[GpuCanvas],
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        max_texture_size: u32,
+        bind_group: impl Fn(&wgpu::TextureView) -> wgpu::BindGroup,
+    ) {
+        let mut painted = FxHashSet::default();
+        for canvas in canvases {
+            if !painted.insert(&canvas.id) {
+                continue;
+            }
+            // Keep thin strips drawable without allocating a full device-sized square
+            // for an unbounded layout. Ignore callbacks owned by another renderer.
+            if !canvas.paint.is::<CanvasPaint>()
+                || canvas.bounds.size.width.0 * canvas.bounds.size.height.0
+                    > (max_texture_size as f32).powi(2)
+            {
+                self.targets.remove(&canvas.id);
+                continue;
+            }
+            let size = canvas_size(&canvas.bounds, max_texture_size);
+            let reuse = self.targets.get(&canvas.id).is_some_and(|t| t.size == size);
+            if !reuse {
+                let view = create_texture(
+                    device,
+                    "wgpu_canvas_target",
+                    size,
+                    CANVAS_FORMAT,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                )
+                .create_view(&Default::default());
+                let target = CanvasTarget {
+                    size,
+                    bind_group: bind_group(&view),
+                    view,
+                    depth_stencil: None,
+                };
+                self.targets.insert(canvas.id.clone(), target);
+            }
+            let Some(target) = self.targets.get_mut(&canvas.id) else {
+                continue;
+            };
+            if let Err(error) = paint_wgpu_canvas(
+                canvas,
+                device,
+                queue,
+                encoder,
+                &target.view,
+                size,
+                !reuse,
+                &mut target.depth_stencil,
+            ) {
+                log::error!("wgpu_canvas {}: {error}", canvas.id);
+                self.targets.remove(&canvas.id);
+            }
+        }
+        self.targets.retain(|id, _| painted.contains(id));
+    }
+
+    pub(crate) fn get(&self, id: &GlobalElementId) -> Option<&CanvasTarget> {
+        self.targets.get(id)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.targets.len()
+    }
+}
+
+fn create_texture(
+    device: &wgpu::Device,
+    label: &str,
+    size: Size<DevicePixels>,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size.width.0 as u32,
+            height: size.height.0 as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
