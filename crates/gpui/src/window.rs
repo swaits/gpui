@@ -6339,6 +6339,43 @@ impl Window {
         });
     }
 
+    /// Paints a GPU canvas into `bounds` for the next frame at the current z-index.
+    ///
+    /// Each frame the renderer calls `paint`, a callback of a type it defines (for wgpu, see
+    /// `gpui_renderer_wgpu::wgpu_canvas`), to draw into a texture it keeps for `id`, then
+    /// composites that texture here, clipped, layered and faded like any other content. Use the
+    /// renderer crate's element rather than calling this directly.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_gpu_canvas(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        id: &GlobalElementId,
+        paint: Rc<dyn Any>,
+        style: &crate::Style,
+        cx: &mut App,
+    ) {
+        self.invalidator.debug_assert_paint();
+        if style.visibility == crate::Visibility::Hidden {
+            return;
+        }
+        self.with_element_opacity(style.opacity, |window| {
+            style.paint(bounds, window, cx, |window, _| {
+                let bounds = window.snap_bounds(bounds);
+                let content_mask = window.snapped_content_mask();
+                window.next_frame.scene.insert_primitive(crate::GpuCanvas {
+                    order: 0,
+                    bounds,
+                    content_mask,
+                    opacity: window.element_opacity(),
+                    scale_factor: window.scale_factor(),
+                    id: id.clone(),
+                    paint,
+                });
+            });
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         self.image_atlas_cache.request_drop(
