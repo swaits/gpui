@@ -56,6 +56,14 @@ impl DeviceErrorState {
         self.lost.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn check_device_after_frame_error(&self, device: &wgpu::Device) {
+        // A canvas can replace our lost callback. Native and WebGL devices expose
+        // validity through wgpu-core. BrowserWebGpu has only the callback.
+        if device.as_core().is_some_and(|core| !core.is_valid()) {
+            self.lost.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn record(&self, error: String) {
         let mut last_error = self.last_error.lock();
         last_error.0 = last_error.0.wrapping_add(1);
