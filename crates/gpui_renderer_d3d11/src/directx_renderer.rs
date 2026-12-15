@@ -1009,7 +1009,7 @@ impl D3D11Renderer {
     fn draw_gpu_canvases(&mut self, canvases: &[GpuCanvas]) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         for canvas in canvases {
-            let Some((view, size)) = self.wgpu.view(&canvas.id) else {
+            let Some((view, size)) = self.wgpu.view(canvas) else {
                 continue;
             };
             let pipeline = &mut self.pipelines.canvas_sprites;

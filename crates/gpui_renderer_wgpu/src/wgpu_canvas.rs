@@ -13,7 +13,7 @@ use gpui::{
     App, Bounds, DevicePixels, Element, ElementId, GlobalElementId, GpuCanvas, InspectorElementId,
     LayoutId, Pixels, Refineable as _, Size, Style, StyleRefinement, Styled, Window,
 };
-use gpui_util::collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::FxHashMap;
 use std::{any::Any, cell::RefCell, rc::Rc};
 
 /// The format of every canvas target. Values written are shown as written: GPUI composites
@@ -348,59 +348,81 @@ pub fn canvas_size(canvas: &GpuCanvas, limit: u32) -> Option<Size<DevicePixels>>
     })
 }
 
-/// The renderer's textures for canvases, one per element id.
-#[derive(Default)]
-pub(crate) struct CanvasTargets {
-    targets: FxHashMap<GlobalElementId, CanvasTarget>,
+/// Per-renderer targets. Publish the cache only after successful submission.
+#[doc(hidden)]
+pub struct CanvasTargets<T> {
+    limit: u32,
+    targets: FxHashMap<GlobalElementId, Slot<T>>,
 }
 
-pub(crate) struct CanvasTarget {
+// A failed allocation or callback still claims its id until the end of the frame.
+struct Slot<T> {
+    seen: bool,
+    target: Option<CanvasTarget<T>>,
+}
+
+struct CanvasTarget<T> {
     size: Size<DevicePixels>,
     view: wgpu::TextureView,
-    pub(crate) bind_group: wgpu::BindGroup,
+    payload: T,
     depth_stencil: Option<wgpu::TextureView>,
 }
 
-impl CanvasTargets {
-    /// Calls each canvas's paint once into its target, recording on `encoder`, and frees the
-    /// targets of canvases not in `canvases`. A canvas id that appears twice is painted once,
-    /// at its first eligible size, and each eligible occurrence draws that target.
-    pub(crate) fn paint(
+impl<T> Default for CanvasTargets<T> {
+    fn default() -> Self {
+        Self {
+            limit: 0,
+            targets: FxHashMap::default(),
+        }
+    }
+}
+
+impl<T> CanvasTargets<T> {
+    /// Paint only the first eligible occurrence. All eligible duplicates share
+    /// its size and target, even when their own bounds differ.
+    pub fn paint(
         &mut self,
         canvases: &[GpuCanvas],
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        max_texture_size: u32,
-        bind_group: impl Fn(&wgpu::TextureView) -> wgpu::BindGroup,
+        limit: u32,
+        create: impl Fn(
+            Size<DevicePixels>,
+            &mut wgpu::CommandEncoder,
+        ) -> anyhow::Result<(wgpu::TextureView, T)>,
     ) {
-        let mut painted = FxHashSet::default();
+        self.limit = limit;
         for canvas in canvases {
-            let Some(size) = canvas_size(canvas, max_texture_size) else {
+            let Some(size) = canvas_size(canvas, limit) else {
                 continue;
             };
-            if !painted.insert(&canvas.id) {
+            let slot = self
+                .targets
+                .entry(canvas.id.clone())
+                .or_insert_with(|| Slot {
+                    seen: false,
+                    target: None,
+                });
+            if std::mem::replace(&mut slot.seen, true) {
                 continue;
             }
-            let reuse = self.targets.get(&canvas.id).is_some_and(|t| t.size == size);
-            if !reuse {
-                let view = create_texture(
-                    device,
-                    "wgpu_canvas_target",
-                    size,
-                    CANVAS_FORMAT,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                )
-                .create_view(&Default::default());
-                let target = CanvasTarget {
-                    size,
-                    bind_group: bind_group(&view),
-                    view,
-                    depth_stencil: None,
+            let new_target = slot.target.as_ref().is_none_or(|t| t.size != size);
+            if new_target {
+                slot.target = match create(size, encoder) {
+                    Ok((view, payload)) => Some(CanvasTarget {
+                        size,
+                        view,
+                        payload,
+                        depth_stencil: None,
+                    }),
+                    Err(error) => {
+                        log::error!("wgpu_canvas {}: {error:#}", canvas.id);
+                        None
+                    }
                 };
-                self.targets.insert(canvas.id.clone(), target);
             }
-            let Some(target) = self.targets.get_mut(&canvas.id) else {
+            let Some(target) = &mut slot.target else {
                 continue;
             };
             if let Err(error) = paint_wgpu_canvas(
@@ -410,21 +432,43 @@ impl CanvasTargets {
                 encoder,
                 &target.view,
                 size,
-                !reuse,
+                new_target,
                 &mut target.depth_stencil,
             ) {
                 log::error!("wgpu_canvas {}: {error}", canvas.id);
-                self.targets.remove(&canvas.id);
+                slot.target = None;
             }
         }
-        self.targets.retain(|id, _| painted.contains(id));
+        self.targets
+            .retain(|_, slot| std::mem::take(&mut slot.seen) && slot.target.is_some());
     }
 
-    pub(crate) fn get(&self, id: &GlobalElementId) -> Option<&CanvasTarget> {
-        self.targets.get(id)
+    /// Never let a skipped occurrence sample another canvas with the same id.
+    pub fn get(&self, canvas: &GpuCanvas) -> Option<(&T, Size<DevicePixels>)> {
+        canvas_size(canvas, self.limit)?;
+        let target = self.targets.get(&canvas.id)?.target.as_ref()?;
+        Some((&target.payload, target.size))
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Return imported DX12 targets to COMMON for D3D11 sampling.
+    pub fn transition_to_present(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.transition_resources(
+            std::iter::empty(),
+            self.targets.values().filter_map(|slot| {
+                Some(wgpu::TextureTransition {
+                    texture: slot.target.as_ref()?.view.texture(),
+                    selector: None,
+                    state: wgpu::TextureUses::PRESENT,
+                })
+            }),
+        );
+    }
+
+    pub fn clear(&mut self) {
+        self.targets.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
         self.targets.is_empty()
     }
 
@@ -432,6 +476,36 @@ impl CanvasTargets {
     pub(crate) fn len(&self) -> usize {
         self.targets.len()
     }
+}
+
+#[doc(hidden)]
+pub fn create_canvas_view(device: &wgpu::Device, size: Size<DevicePixels>) -> wgpu::TextureView {
+    create_texture(
+        device,
+        "wgpu_canvas_target",
+        size,
+        CANVAS_FORMAT,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    )
+    .create_view(&Default::default())
+}
+
+/// Native renderers sample outside wgpu's tracking, so even a blank new target
+/// needs an explicit clear.
+#[doc(hidden)]
+pub fn clear_canvas(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
 }
 
 fn create_texture(
