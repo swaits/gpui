@@ -3448,7 +3448,7 @@ mod tests {
                         };
                         frame.render_pass(desc, |pass| {
                             if invalid {
-                                pass.draw(0..3, 0..1); // No pipeline.
+                                pass.set_viewport(0., 0., 1., 1., 2., 3.); // Invalid depth.
                             }
                         });
                     }
@@ -3482,6 +3482,19 @@ mod tests {
                 renderer.render_scene(&Scene::default(), size)?;
             }
 
+            // An error that does not reject its frame drops every target on the next one.
+            let invalid_sampler = wgpu_canvas("canvas", |frame| {
+                _ = frame.device.create_sampler(&wgpu::SamplerDescriptor {
+                    lod_min_clamp: -1.,
+                    ..Default::default()
+                });
+            });
+            let invalid_sampler = invalid_sampler.into_element().paint_callback();
+            renderer.render_scene(&frame(&invalid_sampler), size)?;
+            assert_eq!(renderer.core.canvases.len(), 2);
+            assert!(renderer.render_scene(&frame(&good), size).is_err());
+            assert!(renderer.core.canvases.is_empty());
+
             // A caller's validation error handler can unwind after painting finishes.
             renderer
                 .context
@@ -3492,6 +3505,27 @@ mod tests {
             }));
             assert!(unwind.is_err());
             assert!(renderer.core.canvases.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn native_helpers_record_the_canvas_target() -> anyhow::Result<()> {
+            let (context, format) = WgpuContext::create_headless()?;
+            let mut renderer = WgpuHeadlessRenderer::from_context(context, format);
+            let paint = clearing(GREEN, &Calls::default());
+            let frame = scene([canvas("a", bounds(0., 0., 4.), &paint).into()]);
+            renderer.render_scene(&frame, device_size(4, 4))?;
+            let view = crate::create_canvas_view(&renderer.context.device, device_size(4, 4));
+            // Another device rejects these commands only because they name the target.
+            let (other, _) = WgpuContext::create_headless()?;
+            for (gpu, accepted) in [(&renderer.context, true), (&other, false)] {
+                let [mut clear, mut present] =
+                    [(); 2].map(|_| gpu.device.create_command_encoder(&Default::default()));
+                crate::clear_canvas(&mut clear, &view);
+                renderer.core.canvases.transition_to_present(&mut present);
+                let submitted = [clear, present].map(|e| gpu.queue.submit([e.finish()]).is_some());
+                assert_eq!(submitted, [accepted; 2]);
+            }
             Ok(())
         }
 
@@ -3552,6 +3586,8 @@ mod tests {
             let mut frame = scene([canvas("a", bounds(0., 0., 8.), &paint).into()]);
             let limit = renderer.core.max_texture_size;
             let target = device_size(16, 16);
+            let at_limit = crate::canvas_size(&frame.gpu_canvases[0], 8);
+            assert_eq!(at_limit, Some(device_size(8, 8)), "exactly the area limit");
             for invalid in [
                 0.,
                 -3.,
@@ -3624,6 +3660,8 @@ mod tests {
             assert!(record(std::slice::from_ref(&small)));
             assert!(!record(&[large, small.clone()]));
             assert!(record(std::slice::from_ref(&small)));
+            targets.clear();
+            assert!(targets.is_empty());
             Ok(())
         }
 
@@ -3667,6 +3705,7 @@ mod tests {
                 &mut depth,
             );
             assert_eq!(error, Err(CanvasPaintError::NotAWgpuCanvas));
+            assert!(error.unwrap_err().to_string().contains("not made by"));
 
             let inner: Rc<RefCell<Option<GpuCanvas>>> = Rc::default();
             let seen = Rc::new(RefCell::new(None));
