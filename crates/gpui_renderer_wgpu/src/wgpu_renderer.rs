@@ -3208,7 +3208,10 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "test-support"))]
     mod gpu_canvas {
         use super::*;
-        use crate::{CanvasPaintError, WgpuCanvasFrame, paint_wgpu_canvas, wgpu_canvas};
+        use crate::{
+            CanvasPaintError, WgpuCanvasFrame, WgpuCanvasPassDescriptor, paint_wgpu_canvas,
+            wgpu_canvas,
+        };
         use gpui::{ElementId, GlobalElementId, GpuCanvas, IntoElement as _};
         use std::{any::Any, cell::RefCell, rc::Rc};
 
@@ -3240,28 +3243,19 @@ mod tests {
                     .borrow_mut()
                     .push((frame.size, frame.new_target, frame.scale_factor));
                 let depth = frame.depth_stencil();
-                frame
-                    .encoder
-                    .begin_render_pass(&wgpu::RenderPassDescriptor {
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: frame.target,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(color),
-                                store: wgpu::StoreOp::Store,
-                            },
-                            depth_slice: None,
-                        })],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: &depth,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(1.0),
-                                store: wgpu::StoreOp::Discard,
-                            }),
-                            stencil_ops: None,
+                let desc = WgpuCanvasPassDescriptor {
+                    load: wgpu::LoadOp::Clear(color),
+                    depth_stencil: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
                         }),
-                        ..Default::default()
-                    });
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                };
+                frame.render_pass(desc, |_| {});
             });
             element.into_element().paint_callback()
         }
@@ -3426,24 +3420,15 @@ mod tests {
             let paint = |invalid| {
                 wgpu_canvas("canvas", move |frame| {
                     if frame.new_target {
-                        let mut pass =
-                            frame
-                                .encoder
-                                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view: frame.target,
-                                        resolve_target: None,
-                                        ops: wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(GREEN),
-                                            store: wgpu::StoreOp::Store,
-                                        },
-                                        depth_slice: None,
-                                    })],
-                                    ..Default::default()
-                                });
-                        if invalid {
-                            pass.draw(0..3, 0..1); // No pipeline.
-                        }
+                        let desc = WgpuCanvasPassDescriptor {
+                            load: wgpu::LoadOp::Clear(GREEN),
+                            ..Default::default()
+                        };
+                        frame.render_pass(desc, |pass| {
+                            if invalid {
+                                pass.draw(0..3, 0..1); // No pipeline.
+                            }
+                        });
                     }
                 })
                 .into_element()
@@ -3595,23 +3580,27 @@ mod tests {
             let renderer = WgpuHeadlessRenderer::new()?;
             let resources = renderer.core.resources();
             let (device, queue) = (&resources.device, &resources.queue);
-            let target = device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: None,
-                    size: wgpu::Extent3d {
-                        width: 4,
-                        height: 4,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: crate::CANVAS_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                })
-                .create_view(&Default::default());
+            let make_target = || {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: None,
+                        size: wgpu::Extent3d {
+                            width: 4,
+                            height: 4,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: crate::CANVAS_FORMAT,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    })
+                    .create_view(&Default::default())
+            };
+            let target = make_target();
+            let scratch = make_target();
             let mut encoder = device.create_command_encoder(&Default::default());
             let mut depth = None;
             let foreign: Rc<dyn Any> = Rc::new(());
@@ -3638,8 +3627,8 @@ mod tests {
                         &canvas,
                         frame.device,
                         frame.queue,
-                        frame.encoder,
-                        frame.target,
+                        &mut frame.device.create_command_encoder(&Default::default()),
+                        &scratch,
                         frame.size,
                         false,
                         &mut depth,

@@ -9,7 +9,7 @@ use gpui::{
     Entity, HeadlessAppContext, IntoElement, Render, StyleRefinement, Window, deferred, div,
     prelude::*, px, rgb, size,
 };
-use gpui_platform::{WgpuCanvas, wgpu, wgpu_canvas};
+use gpui_platform::{WgpuCanvas, WgpuCanvasPassDescriptor, wgpu, wgpu_canvas};
 
 /// Not black, not a primary: a wrong blend or a wrong opacity shows in every channel.
 const BACKGROUND: [u8; 3] = [32, 64, 128];
@@ -36,20 +36,11 @@ fn canvas(id: impl Into<ElementId>, color: [f64; 4], seen: &Rc<Cell<Seen>>) -> W
         now.device_limit = frame.device.limits().max_texture_dimension_2d;
         seen.set(now);
         let [r, g, b, a] = color;
-        frame
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame.target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
+        let desc = WgpuCanvasPassDescriptor {
+            load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+            ..Default::default()
+        };
+        frame.render_pass(desc, |_| {});
     })
 }
 

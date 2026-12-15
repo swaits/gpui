@@ -1,7 +1,7 @@
 //! Two independent GPU views. Click either swatch to cycle its color.
 //! Run with `cargo run -p gpui_platform --features wgpu,x11,wayland --example wgpu_views`.
 use gpui::{App, Context, Window, WindowOptions, div, prelude::*, px, rgb};
-use gpui_platform::{application, wgpu, wgpu_canvas};
+use gpui_platform::{WgpuCanvasPassDescriptor, application, wgpu, wgpu_canvas};
 
 struct Swatches([usize; 2]);
 
@@ -34,21 +34,12 @@ impl Render for Swatches {
                                 b: component(0),
                                 a: 1.,
                             };
-                            frame
-                                .encoder
-                                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some("Swatch"),
-                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view: frame.target,
-                                        depth_slice: None,
-                                        resolve_target: None,
-                                        ops: wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(clear),
-                                            store: wgpu::StoreOp::Store,
-                                        },
-                                    })],
-                                    ..Default::default()
-                                });
+                            let desc = WgpuCanvasPassDescriptor {
+                                label: Some("Swatch"),
+                                load: wgpu::LoadOp::Clear(clear),
+                                ..Default::default()
+                            };
+                            frame.render_pass(desc, |_| {});
                         })
                         .size_full(),
                     )

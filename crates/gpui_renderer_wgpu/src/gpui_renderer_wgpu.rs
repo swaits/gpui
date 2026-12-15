@@ -8,7 +8,8 @@ pub use cosmic_text_system::*;
 pub use wgpu;
 pub use wgpu_atlas::*;
 pub use wgpu_canvas::{
-    CANVAS_DEPTH_STENCIL_FORMAT, CANVAS_FORMAT, WgpuCanvas, WgpuCanvasFrame, wgpu_canvas,
+    CANVAS_DEPTH_STENCIL_FORMAT, CANVAS_FORMAT, WgpuCanvas, WgpuCanvasFrame, WgpuCanvasPass,
+    WgpuCanvasPassDescriptor, wgpu_canvas,
 };
 #[doc(hidden)]
 pub use wgpu_canvas::{CanvasPaintError, canvas_size, paint_wgpu_canvas};

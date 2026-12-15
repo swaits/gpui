@@ -22,45 +22,51 @@ pixels.
 
 ## Draw one frame {#draw-one-frame}
 
-GPUI supplies a color attachment and submits the commands after the callback
-returns. The triangle example records a single render pass.
+Call `frame.render_pass` once for each pass. GPUI ends the pass when the
+closure returns and submits the commands after paint. The triangle example
+clears the canvas to black before drawing.
 
 ```rust
+use gpui_platform::{WgpuCanvasFrame, WgpuCanvasPassDescriptor, wgpu};
+
 fn draw(frame: &mut WgpuCanvasFrame, pipeline: &wgpu::RenderPipeline) {
-    let mut pass = frame
-        .encoder
-        .begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Triangle"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: frame.target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-    pass.set_pipeline(pipeline);
-    pass.draw(0..3, 0..1);
+    let desc = WgpuCanvasPassDescriptor {
+        label: Some("Triangle"),
+        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        ..Default::default()
+    };
+    frame.render_pass(desc, |pass| {
+        pass.set_pipeline(pipeline);
+        pass.draw(0..3, 0..1);
+    });
 }
 ```
+
+Use `Default::default()` to clear to transparent black. To draw over previous
+contents, set `load` to `wgpu::LoadOp::Load`. To reuse the entire previous
+frame, skip the pass when `frame.new_target` is false.
 
 Build the color pipeline with `CANVAS_FORMAT`. For an opaque canvas, clear
 with alpha 1 and write alpha 1. For transparency, supply straight alpha.
 For example, half-transparent red is `(1.0, 0.0, 0.0, 0.5)`. GPUI applies
 element opacity during composition.
 
-Call `frame.depth_stencil()` before borrowing the encoder if a pass needs
-depth or stencil. Use `CANVAS_DEPTH_STENCIL_FORMAT` when building that pipeline.
-Clear the attachments you depend on at the start of a frame.
+For depth or stencil, call `frame.depth_stencil()` before the pass and use
+the returned view in the descriptor's `depth_stencil` attachment. Build the
+pipeline with `CANVAS_DEPTH_STENCIL_FORMAT`.
+
+For MSAA, supply your own multisampled color view in `multisampled`. Match
+the canvas size and format, and use the same sample count for your pipeline
+and any depth attachment. GPUI resolves the color into the canvas and
+discards the samples. In this mode `load` applies to the multisampled view.
 
 ## Keep state across frames {#keep-state-across-frames}
 
 Keep shaders, pipelines and static geometry on the view. Build them on first
 paint with `frame.device` and rebuild them if the device changes. Use
-`frame.queue` for uploads. Leave submission and presentation to GPUI.
+`frame.queue` for uploads. For offscreen work, create your own command encoder
+with `frame.device` and submit to `frame.queue` before returning from paint.
+GPUI submits the canvas passes afterward.
 
 When `frame.new_target` is true, recreate any resources that depend on the
 target size. Use the actual `frame.size` for aspect ratio and viewport

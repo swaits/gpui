@@ -500,13 +500,12 @@ mod tests {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 div().size_full().children((0..48usize).map(|i| {
                     gpui_renderer_wgpu::wgpu_canvas(("cell", i), |frame| {
-                        clear_to(wgpu::Color::RED)(
-                            frame.device,
-                            frame.queue,
-                            frame.encoder,
-                            frame.target,
-                            frame.size,
-                            CANVAS_FORMAT,
+                        frame.render_pass(
+                            gpui_renderer_wgpu::WgpuCanvasPassDescriptor {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                                ..Default::default()
+                            },
+                            |_| {},
                         );
                     })
                     .absolute()
@@ -552,13 +551,12 @@ mod tests {
                             frame.device.destroy();
                             return;
                         };
-                        clear_to(color)(
-                            frame.device,
-                            frame.queue,
-                            frame.encoder,
-                            frame.target,
-                            frame.size,
-                            CANVAS_FORMAT,
+                        frame.render_pass(
+                            gpui_renderer_wgpu::WgpuCanvasPassDescriptor {
+                                load: wgpu::LoadOp::Clear(color),
+                                ..Default::default()
+                            },
+                            |_| {},
                         );
                     })
                     .size_full(),

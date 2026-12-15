@@ -13,7 +13,6 @@ workspace = true
 
 [lib]
 path = "src/gpui_renderer_wgpu.rs"
-doctest = false
 
 [features]
 default = []

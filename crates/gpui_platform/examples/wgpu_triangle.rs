@@ -1,6 +1,8 @@
 //! Run with `cargo run -p gpui_platform --features wgpu,x11,wayland --example wgpu_triangle`.
 use gpui::{App, Context, Window, WindowOptions, prelude::*};
-use gpui_platform::{CANVAS_FORMAT, WgpuCanvasFrame, application, wgpu, wgpu_canvas};
+use gpui_platform::{
+    CANVAS_FORMAT, WgpuCanvasFrame, WgpuCanvasPassDescriptor, application, wgpu, wgpu_canvas,
+};
 use std::{cell::RefCell, rc::Rc};
 
 #[derive(Default)]
@@ -28,23 +30,15 @@ impl Render for Triangle {
 }
 
 fn draw(frame: &mut WgpuCanvasFrame, pipeline: &wgpu::RenderPipeline) {
-    let mut pass = frame
-        .encoder
-        .begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Triangle"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: frame.target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-    pass.set_pipeline(pipeline);
-    pass.draw(0..3, 0..1);
+    let desc = WgpuCanvasPassDescriptor {
+        label: Some("Triangle"),
+        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        ..Default::default()
+    };
+    frame.render_pass(desc, |pass| {
+        pass.set_pipeline(pipeline);
+        pass.draw(0..3, 0..1);
+    });
 }
 
 fn create_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {

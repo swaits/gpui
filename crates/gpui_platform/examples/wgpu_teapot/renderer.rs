@@ -1,4 +1,4 @@
-//! The teapot renderer: ordinary wgpu, with no GPUI types.
+//! The teapot renderer: a depth-tested scene on a wgpu canvas.
 //!
 //! The mesh, pipelines and bind group are made once per device; a resize remakes only
 //! the depth and multisample textures; a frame writes one 144-byte uniform. It uses
@@ -6,6 +6,7 @@
 
 use crate::mesh;
 use gpui_platform::wgpu::{self, util::DeviceExt as _};
+use gpui_platform::{CANVAS_FORMAT, WgpuCanvasFrame, WgpuCanvasPassDescriptor};
 use std::f32::consts::{FRAC_PI_2, PI};
 
 /// Vertical field of view of the camera.
@@ -14,6 +15,7 @@ const FOV_Y: f32 = 30.0 * PI / 180.0;
 const MARGIN: f32 = 1.12;
 /// Quads per patch edge: 32 × 2 × 14² triangles is smooth at any window size.
 pub(crate) const SEGMENTS: u32 = 14;
+const SAMPLES: u32 = 4;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// The shader's `Scene` block: a matrix and five vectors.
 const SCENE_BYTES: usize = 16 * 4 + 5 * 4 * 4;
@@ -168,20 +170,11 @@ fn mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
 struct Targets {
     size: [u32; 2],
     depth: wgpu::TextureView,
-    color: Option<wgpu::TextureView>,
+    color: wgpu::TextureView,
 }
 
-/// Pipeline settings, in one place.
-pub(crate) struct Options {
-    pub(crate) samples: u32,
-    pub(crate) depth_compare: wgpu::CompareFunction,
-    pub(crate) depth_usage: wgpu::TextureUsages,
-}
-
-/// Draws the teapot scene into any colour target of the format it was built for.
+/// Draws the teapot scene with 4× MSAA into a wgpu canvas.
 pub(crate) struct TeapotRenderer {
-    format: wgpu::TextureFormat,
-    options: Options,
     framing: Framing,
     background: wgpu::RenderPipeline,
     floor: wgpu::RenderPipeline,
@@ -195,21 +188,7 @@ pub(crate) struct TeapotRenderer {
 }
 
 impl TeapotRenderer {
-    /// Builds the mesh, buffers and pipelines for targets of `format`, with 4× MSAA.
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let options = Options {
-            samples: 4,
-            depth_compare: wgpu::CompareFunction::Less,
-            depth_usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        };
-        Self::with_options(device, format, options)
-    }
-
-    pub(crate) fn with_options(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        options: Options,
-    ) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let mesh = mesh::teapot(SEGMENTS);
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("teapot vertices"),
@@ -284,7 +263,7 @@ impl TeapotRenderer {
                         entry_point: Some(&format!("{name}_fs")),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
-                            format,
+                            format: CANVAS_FORMAT,
                             blend,
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
@@ -295,7 +274,7 @@ impl TeapotRenderer {
                         format: DEPTH,
                         depth_write_enabled: Some(depth),
                         depth_compare: Some(if depth {
-                            options.depth_compare
+                            wgpu::CompareFunction::Less
                         } else {
                             wgpu::CompareFunction::Always
                         }),
@@ -303,7 +282,7 @@ impl TeapotRenderer {
                         bias: Default::default(),
                     }),
                     multisample: wgpu::MultisampleState {
-                        count: options.samples,
+                        count: SAMPLES,
                         ..Default::default()
                     },
                     multiview_mask: None,
@@ -311,12 +290,10 @@ impl TeapotRenderer {
                 })
             };
         Self {
-            format,
             framing: Framing::of(&mesh),
             background: pipeline("background", &[], false, None),
             floor: pipeline("floor", &[], false, Some(wgpu::BlendState::ALPHA_BLENDING)),
             teapot: pipeline("teapot", &[Some(vertex_layout)], true, None),
-            options,
             vertices,
             indices,
             index_count: mesh.indices.len() as u32,
@@ -326,75 +303,45 @@ impl TeapotRenderer {
         }
     }
 
-    /// Records one frame into `encoder`, clearing and filling `target`.
-    ///
-    /// `size` is the target's size in physical pixels. `target` must be a view of
-    /// a texture of the format given to [`TeapotRenderer::new`].
-    pub(crate) fn render(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        size: [u32; 2],
-        orbit: &Orbit,
-    ) {
-        let size = size.map(|s| s.max(1));
+    pub(crate) fn render(&mut self, frame: &mut WgpuCanvasFrame, orbit: &Orbit) {
+        let size = [frame.size.width.0 as u32, frame.size.height.0 as u32];
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
-            self.targets = Some(self.make_targets(device, size));
+            self.targets = Some(Self::make_targets(frame.device, size));
         }
-        queue.write_buffer(
+        frame.queue.write_buffer(
             &self.uniforms,
             0,
-            &Self::scene_bytes(&self.framing, self.format, orbit, size),
+            &Self::scene_bytes(&self.framing, CANVAS_FORMAT, orbit, size),
         );
         let targets = self.targets.as_ref().expect("made above");
-        let (view, resolve_target, store) = match &targets.color {
-            Some(msaa) => (msaa, Some(target), wgpu::StoreOp::Discard),
-            None => (target, None, wgpu::StoreOp::Store),
-        };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let desc = WgpuCanvasPassDescriptor {
             label: Some("teapot"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            multisampled: Some(&targets.color),
+            depth_stencil: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &targets.depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
-                    store: if resolve_target.is_some()
-                        && self.options.depth_usage == wgpu::TextureUsages::RENDER_ATTACHMENT
-                    {
-                        wgpu::StoreOp::Discard
-                    } else {
-                        wgpu::StoreOp::Store
-                    },
+                    store: wgpu::StoreOp::Discard,
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
+        };
+        frame.render_pass(desc, |pass| {
+            pass.set_bind_group(0, Some(&self.bind_group), &[]);
+            pass.set_pipeline(&self.background);
+            pass.draw(0..3, 0..1);
+            pass.set_pipeline(&self.floor);
+            pass.draw(0..6, 0..1);
+            pass.set_pipeline(&self.teapot);
+            pass.set_vertex_buffer(0, Some(self.vertices.slice(..)));
+            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.index_count, 0, 0..1);
         });
-        pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.set_pipeline(&self.background);
-        pass.draw(0..3, 0..1);
-        pass.set_pipeline(&self.floor);
-        pass.draw(0..6, 0..1);
-        pass.set_pipeline(&self.teapot);
-        pass.set_vertex_buffer(0, self.vertices.slice(..));
-        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.index_count, 0, 0..1);
     }
 
-    fn make_targets(&self, device: &wgpu::Device, size: [u32; 2]) -> Targets {
-        let texture = |label, format, usage| {
+    fn make_targets(device: &wgpu::Device, size: [u32; 2]) -> Targets {
+        let texture = |label, format| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -404,26 +351,19 @@ impl TeapotRenderer {
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
-                    sample_count: self.options.samples,
+                    sample_count: SAMPLES,
                     dimension: wgpu::TextureDimension::D2,
                     format,
-                    usage,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         };
-        let msaa = self.options.samples > 1;
         Targets {
             size,
-            depth: texture("teapot depth", DEPTH, self.options.depth_usage),
-            color: msaa.then(|| {
-                texture(
-                    "teapot msaa",
-                    self.format,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT,
-                )
-            }),
+            depth: texture("teapot depth", DEPTH),
+            color: texture("teapot msaa", CANVAS_FORMAT),
         }
     }
 
