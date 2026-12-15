@@ -5,7 +5,7 @@ use std::{cell::Cell, cell::RefCell, rc::Rc, sync::Arc};
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, AnyWindowHandle, AppContext as _, BgraImage, Context, HeadlessAppContext,
+    AnyElement, AnyWindowHandle, AppContext as _, BgraImage, Bounds, Context, HeadlessAppContext,
     InteractiveElement as _, IntoElement, MouseDownEvent, MouseUpEvent, ParentElement as _,
     PlatformInput, Render, StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
     rgb, size,
@@ -73,6 +73,8 @@ impl Probe {
         wgpu_canvas(id, move |frame| {
             let (draws, new, ..) = probe.seen.get();
             let size = (frame.size.width.0 as u32, frame.size.height.0 as u32);
+            let texture = frame.target.texture();
+            assert_eq!((texture.width(), texture.height()), size);
             let new = new + frame.new_target as u32;
             probe.seen.set((draws + 1, new, size, frame.scale_factor));
             record(frame, probe.paint.get());
@@ -284,6 +286,100 @@ fn two_canvases_map_one_to_one_at_fractional_scales() -> Result<()> {
             for (x, y) in [(ox - 1, oy), (ox, oy - 1), (ox + w, oy), (ox, oy + h)] {
                 assert_eq!(pixel(&image, x, y), [0, 0, 255, 255], "outside at {x},{y}");
             }
+        }
+    }
+    Ok(())
+}
+
+/// Deliver platform bounds callbacks before drawing exactly one scene, then read that scene back.
+#[test]
+fn canvas_tracks_platform_bounds_on_the_first_frame() -> Result<()> {
+    let layout = Rc::new(Cell::new(None));
+    let probe = Probe::new(Paint::Coordinates);
+    let (seen, canvas) = (layout.clone(), probe.clone());
+    let mut harness = Harness::open(1.25, move || {
+        let seen = seen.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().h(px(48.)).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .on_children_prepainted(move |bounds, window, _| {
+                        seen.set(Some((bounds[0], window.viewport_size())));
+                    })
+                    .child(canvas.canvas("resize").size_full()),
+            )
+            .into_any_element()
+    })?;
+    let small = (600., 400., 1.25, 1);
+    let large = (1000., 704., 1.25, 1);
+    let cases = [small, large, small, large, small, small]
+        .into_iter()
+        .chain([
+            (81., 73., 1.25, 1),
+            (81., 73., 1.5, 1),
+            (79.25, 91.25, 1.5, 1),
+            (1000., 704., 1.25, 5),
+            (600., 400., 1.25, 5),
+        ]);
+    // Each burst checks the first frame at its final size.
+    let bursts = (0..100).map(|i| (73.25 + i as f32, 81.25 + (i % 17) as f32, 1.25, 100));
+    let sweep = std::env::var_os("GPUI_CANVAS_RESIZE_SWEEP").is_some();
+    let cases = cases.chain(bursts.take(100 * usize::from(sweep)));
+    for (i, (width, height, scale, count)) in cases.enumerate() {
+        let requested = size(px(width), px(height));
+        harness.cx.update_window(harness.window, |_, window, _| {
+            let mut set = |size| window.set_bounds(Bounds::new(point(px(0.), px(0.)), size), None);
+            for step in 1..count {
+                let n = i * count + step;
+                set(size(
+                    px(65.25 + (n * 17 % 83) as f32),
+                    px(75.25 + (n * 29 % 71) as f32),
+                ));
+            }
+            set(requested);
+        })?;
+        harness.cx.run_until_parked();
+        if scale != harness.scale {
+            harness
+                .cx
+                .simulate_window_scale_factor_change(harness.window, scale);
+            harness.scale = scale;
+        }
+        layout.set(None);
+        let (before, _) = probe.counts();
+        let image = harness.frame()?;
+
+        let (element, viewport) = layout.take().expect("canvas layout on first frame");
+        assert_eq!(viewport, requested, "window geometry");
+        assert_eq!(element.origin, point(px(0.), px(48.)));
+        assert_eq!(image.size(), viewport.to_device_pixels(scale));
+
+        // GPUI snaps layout edges to nearest pixels with ties toward zero.
+        let snap = |p: gpui::Pixels| (f32::from(p) * scale - 0.5).ceil() as u32;
+        let top = snap(element.top());
+        let (calls, _, (w, h), canvas_scale) = probe.seen.get();
+        assert_eq!(calls, before + 1, "canvas paints per captured frame");
+        assert_eq!(canvas_scale, scale);
+        let extent = (snap(viewport.width), snap(viewport.height) - top);
+        assert_eq!(
+            (snap(element.right()), snap(element.bottom()) - top),
+            extent
+        );
+        assert_eq!(
+            (w, h),
+            extent,
+            "canvas extent at {requested:?}, scale {scale}"
+        );
+        assert_eq!(pixel(&image, 0, top - 1), [0, 0, 255, 255]);
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            let parity = 255 * ((x + y) % 2) as u8;
+            let marker = [x.min(255) as u8, y.min(255) as u8, parity, 255];
+            assert_eq!(pixel(&image, x, y + top), marker, "edge ({x}, {y})");
         }
     }
     Ok(())

@@ -198,8 +198,6 @@ fn cached_and_deferred_canvases_replay() -> Result<()> {
     assert_eq!(shared.renders.get(), drawn, "the view was not replayed");
     assert_eq!(shared.over.get().new_targets, 1);
     opacity.set(0.5);
-    // GPUI may replay once under the old opacity and repaint on the next frame.
-    harness.frame()?;
     assert_pixel(&harness.frame()?, 28, 28, over_background(GREEN, 0.5));
     assert_eq!(shared.plain.get().new_targets, 1);
     Ok(())
