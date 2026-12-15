@@ -104,12 +104,12 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
-    FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
-    KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    FileDragPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, GraphicalEnvironment,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
+    Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, TouchPhase,
+    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -618,21 +618,18 @@ impl WaylandClientStatePtr {
         Some((id.clone(), output.clone()))
     }
 
-    fn dispatch_scheduled_frames(&self) {
+    // Ticking can re-enter GPUI, so release the client borrow before drawing.
+    fn pending_windows(&self, source: FrameRequestSource) -> SmallVec<[WaylandWindowStatePtr; 4]> {
         let Some(client) = self.0.upgrade() else {
-            return;
+            return SmallVec::new();
         };
-        // Release the client borrow before ticking: the tick re-enters GPUI, which can
-        // borrow the client again (e.g. IME updates).
-        let windows = client
+        client
             .borrow()
             .windows
             .values()
+            .filter(|window| window.needs_dispatch(source))
             .cloned()
-            .collect::<Vec<WaylandWindowStatePtr>>();
-        for window in windows {
-            window.scheduled_frame_fired();
-        }
+            .collect()
     }
 
     /// Queue a retry tick for `surface_id` one refresh interval from now. An immediate
@@ -1153,7 +1150,11 @@ impl WaylandConnection {
         client.register_source(
             handle.insert_source(frame_ping_source, {
                 let client = pointer.clone();
-                move |_, _, _| client.dispatch_scheduled_frames()
+                move |_, _, _| {
+                    for window in client.pending_windows(FrameRequestSource::LocalSchedule) {
+                        window.scheduled_frame_fired();
+                    }
+                }
             }),
             "failed to register Wayland frame source",
         )?;
@@ -1250,7 +1251,18 @@ impl WaylandConnection {
         client.register_source(
             handle.insert_source(WaylandSource::new(conn, event_queue), {
                 let mut client = pointer;
-                move |_, queue, _| queue.dispatch_pending(&mut client)
+                move |_, queue, _| {
+                    let dispatched = queue.dispatch_pending(&mut client)?;
+                    // WaylandSource repeats until zero. Draw after the last batch,
+                    // before calloop runs foreground idles or polls again.
+                    if dispatched == 0 {
+                        let windows = client.pending_windows(FrameRequestSource::NativeCallback);
+                        WaylandWindowStatePtr::dispatch_native_frames(&windows, || {
+                            let _ = queue.flush();
+                        });
+                    }
+                    Ok(dispatched)
+                }
             }),
             "failed to register Wayland connection source",
         )?;
@@ -3267,6 +3279,41 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 }
 
 #[cfg(test)]
+impl Globals {
+    pub(super) fn inert(
+        connection: &Connection,
+        executor: ForegroundExecutor,
+        frame_ping: Ping,
+    ) -> (Self, WaylandClientStatePtr) {
+        let backend = connection.backend().downgrade();
+        let globals = Self {
+            qh: connection.new_event_queue().handle(),
+            activation: None,
+            compositor: Proxy::inert(backend.clone()),
+            cursor_shape_manager: None,
+            data_device_manager: None,
+            primary_selection_manager: None,
+            wm_base: Proxy::inert(backend.clone()),
+            shm: Proxy::inert(backend.clone()),
+            seat: Proxy::inert(backend),
+            viewporter: None,
+            fractional_scale_manager: None,
+            decoration_manager: None,
+            layer_shell: None,
+            kde_blur_manager: None,
+            background_effects_manager: None,
+            text_input_manager: None,
+            gesture_manager: None,
+            dialog: None,
+            system_bell: None,
+            executor,
+            frame_ping,
+        };
+        (globals, WaylandClientStatePtr(Weak::new()))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::{cell::Cell, fs::OpenOptions, io::Write as _};
 
@@ -3616,40 +3663,5 @@ mod tests {
         std::fs::remove_file(&path).expect("remove keymap file");
         file.write_all(contents).expect("write keymap file");
         OwnedFd::from(file)
-    }
-}
-
-#[cfg(test)]
-impl Globals {
-    pub(super) fn inert(
-        connection: &Connection,
-        executor: ForegroundExecutor,
-        frame_ping: Ping,
-    ) -> (Self, WaylandClientStatePtr) {
-        let backend = connection.backend().downgrade();
-        let globals = Self {
-            qh: connection.new_event_queue().handle(),
-            activation: None,
-            compositor: Proxy::inert(backend.clone()),
-            cursor_shape_manager: None,
-            data_device_manager: None,
-            primary_selection_manager: None,
-            wm_base: Proxy::inert(backend.clone()),
-            shm: Proxy::inert(backend.clone()),
-            seat: Proxy::inert(backend),
-            viewporter: None,
-            fractional_scale_manager: None,
-            decoration_manager: None,
-            layer_shell: None,
-            kde_blur_manager: None,
-            background_effects_manager: None,
-            text_input_manager: None,
-            gesture_manager: None,
-            dialog: None,
-            system_bell: None,
-            executor,
-            frame_ping,
-        };
-        (globals, WaylandClientStatePtr(Weak::new()))
     }
 }
