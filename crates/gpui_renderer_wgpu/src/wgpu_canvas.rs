@@ -37,16 +37,26 @@ pub struct WgpuCanvasPassDescriptor<'a> {
     pub depth_stencil: Option<wgpu::RenderPassDepthStencilAttachment<'a>>,
 }
 
+mod seal {
+    pub trait Sealed {}
+}
+
 /// Drawing commands available inside [`WgpuCanvasFrame::render_pass`].
-pub trait WgpuCanvasPass<'a>: wgpu::util::RenderEncoder<'a> {
+/// Only GPUI implements this trait, so it can gain commands.
+pub trait WgpuCanvasPass<'a>: seal::Sealed + wgpu::util::RenderEncoder<'a> {
     /// Restrict drawing to a rectangle in physical pixels.
     fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32);
     /// Set the reference value for stencil tests.
     fn set_stencil_reference(&mut self, value: u32);
+    /// Set the color used by [`wgpu::BlendFactor::Constant`].
+    fn set_blend_constant(&mut self, color: wgpu::Color);
+    /// Execute bundles in order, then clear the pipeline, bind groups and buffers set on the pass.
+    fn execute_bundles(&mut self, bundles: &[&wgpu::RenderBundle]);
     /// Set the viewport in physical pixels and its depth range.
     fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32);
 }
 
+impl seal::Sealed for wgpu::RenderPass<'_> {}
 impl<'a> WgpuCanvasPass<'a> for wgpu::RenderPass<'a> {
     fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
         self.set_scissor_rect(x, y, width, height)
@@ -54,6 +64,14 @@ impl<'a> WgpuCanvasPass<'a> for wgpu::RenderPass<'a> {
 
     fn set_stencil_reference(&mut self, value: u32) {
         self.set_stencil_reference(value)
+    }
+
+    fn set_blend_constant(&mut self, color: wgpu::Color) {
+        self.set_blend_constant(color)
+    }
+
+    fn execute_bundles(&mut self, bundles: &[&wgpu::RenderBundle]) {
+        self.execute_bundles(bundles.iter().copied())
     }
 
     fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
