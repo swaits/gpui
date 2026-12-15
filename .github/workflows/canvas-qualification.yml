@@ -1,71 +1,117 @@
-name: Qualify the Apple backends and FreeBSD font fixture
+name: Isolate simultaneous Windows canvas initialization
 on:
   push:
     branches: [wgpu-canvas-validation]
 permissions:
   contents: read
-concurrency:
-  group: apple-bsd-qualification-${{ github.sha }}
-  cancel-in-progress: true
-
 jobs:
-  platform:
+  rendering:
     if: github.repository == 'swaits/gpui'
-    uses: ./.github/workflows/platform.yml
-    with:
-      linux: false
-      freebsd: true
-      windows: false
-      web: false
-      ios: false
-
-  apple:
-    if: github.repository == 'swaits/gpui'
-    name: Canvas on ${{ matrix.platform }}
-    runs-on: macos-26
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macOS
-            sdk: macosx
-          - platform: iOS simulator
-            sdk: iphonesimulator
+    runs-on: windows-2022
+    timeout-minutes: 45
     env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
+      PYTHONUTF8: '1'
       CARGO_INCREMENTAL: '0'
-    defaults:
-      run:
-        shell: bash
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
-      - name: Prepare Metal
-        env:
-          SDK: ${{ matrix.sdk }}
+      - uses: ./.github/actions/ci-setup
+      - name: Exercise concurrent canvas creation with the production code
+        shell: bash
         run: |
-          if ! xcrun --sdk "$SDK" metal --version; then
-            xcodebuild -downloadComponent MetalToolchain
-            xcrun --sdk "$SDK" metal --version
-          fi
-      - name: Run Metal pixel tests and platform canvas tests
-        if: matrix.sdk == 'macosx'
+          set -euo pipefail
+          cat >pair_test.py <<'PYCODE'
+          import subprocess, os, json, sys, pathlib
+          lines=subprocess.check_output(['cargo','test','--no-run','--locked','-p','gpui_platform','--features','wgpu,test-support','--example','wgpu_teapot','--message-format=json-render-diagnostics'],text=True).splitlines()
+          exe,=[x['executable'] for x in map(json.loads,lines) if x.get('executable') and x['target']['name']=='wgpu_teapot']
+          filters=['tests::only_changed_targets_are_drawn','tests::phone_frame_contains_the_lit_teapot_below_the_toolbar','--exact','--test-threads=2','--nocapture']
+          def series(case, count, filters):
+              print('::group::'+case,flush=True)
+              errors=[]
+              for i in range(count):
+                  env=os.environ.copy()
+                  if case not in ('original','default','suite'):
+                      env['GPUI_'+case]='1'
+                  if i==0 and case not in ('original','suite'): env['GPUI_TRACE_PAIR']='1'
+                  p=subprocess.run([exe,*filters],capture_output=True,text=True,errors="replace",env=env,timeout=60)
+                  output=p.stdout+p.stderr
+                  if i==0 or (p.returncode and not errors): print(output,flush=True)
+                  if p.returncode: errors.append(hex(p.returncode&0xffffffff))
+                  elif ('2 passed;' if filters else '12 passed;') not in output: raise ValueError(output)
+              print('Result',case, count-len(errors),'passed out of',count,'errors',errors,flush=True)
+              print('::endgroup::',flush=True)
+              return errors
+          if sys.argv[1]=='baseline':
+              a=series('original',5,filters)
+              b=series('suite',4,[])
+              open('pair-stats.txt','w').write(str(len(a)+len(b)))
+          else:
+              for c in ['default','TLS','FXC','NO_DEBUG','LOCK_DEVICE','LOCK_SHADER','LOCK_TEXT','LOCK_INTEROP','NO_LABELS','SINGLE','KEEP_BUFFER']:
+                  series(c,4,filters)
+              if int(open('pair-stats.txt').read()): raise SystemExit('Unmodified Windows test failure reproduced.')
+          PYCODE
+          python -u pair_test.py baseline
+      - name: Separate shared state in the temporary runner checkout
+        shell: bash
         run: |
-          cargo test --locked -p gpui_renderer_metal --features wgpu,test-support --lib metal_canvas::tests:: | tee "$RUNNER_TEMP/metal.log"
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/metal.log"
-          cargo test --locked --no-fail-fast -p gpui_platform --features wgpu,test-support --test wgpu_canvas --test wgpu_canvas_edges --example wgpu_teapot --example wgpu_triangle --example wgpu_views | tee "$RUNNER_TEMP/canvas.log"
-          # Two integration suites and three example suites, none of them empty.
-          test "$(grep -Ec '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$RUNNER_TEMP/canvas.log")" -eq 5
-      - name: Check iOS builds and run Metal pixel tests in the booted simulator
-        if: matrix.sdk == 'iphonesimulator'
-        run: |
-          rustup target add aarch64-apple-ios-sim aarch64-apple-ios
-          cargo check --locked -p gpui_platform --features wgpu --target aarch64-apple-ios-sim --target aarch64-apple-ios
-          smoke=.github/scripts/ios-simulator-smoke.sh
-          grep -Fq 'build-simulator.sh --locked' "$smoke"
-          grep -Fq 'cargo test --locked -p gpui_platform_ios --target' "$smoke"
-          sed 's/build-simulator.sh --locked/build-simulator.sh --locked --features wgpu/;s/-p gpui_platform_ios --target/-p gpui_platform_ios --features wgpu --target/' "$smoke" > "$RUNNER_TEMP/ios-simulator-smoke.sh"
-          # Run a file: a child that reads stdin would swallow the rest of a piped script.
-          bash "$RUNNER_TEMP/ios-simulator-smoke.sh"
+          set -euo pipefail
+          python - <<'PYCODE'
+          from pathlib import Path
+          t = Path('crates/gpui_platform/examples/wgpu_teapot')
+          d = Path('crates/gpui_renderer_d3d11/src/wgpu_interop.rs')
+          def subst(path, before, after):
+              s = path.read_text(encoding='utf-8')
+              assert s.count(before) == 1, before
+              path.write_text(s.replace(before, after), encoding='utf-8')
+
+          def insert(path, anchor, code):
+              subst(path, anchor, code+'\n'+anchor)
+
+          def mark(path, anchor, label):
+              insert(path, anchor, 'if std::env::var_os("GPUI_TRACE_PAIR").is_some() { eprintln!("Stage {:?} '+label+'", std::thread::current().name()); }')
+
+          def guard(path, anchor, key):
+              insert(path, anchor, 'static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()); let _guard = std::env::var_os("GPUI_LOCK_'+key+'").map(|_| LOCK.lock().unwrap());')
+
+          insert(d, '    descriptor\n}', '''
+              if std::env::var_os("GPUI_FXC").is_some() {
+                  descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+              }
+              if std::env::var_os("GPUI_NO_DEBUG").is_some() {
+                  descriptor.flags.remove(wgpu::InstanceFlags::DEBUG);
+              }
+          ''')
+          subst(d, 'let instance = INSTANCE.get_or_init(|| wgpu::Instance::new(instance_descriptor()));','''let instance = if std::env::var_os("GPUI_TLS").is_some() {
+              thread_local! { static LOCAL: wgpu::Instance = wgpu::Instance::new(instance_descriptor()); }
+              LOCAL.with(Clone::clone)
+          } else { INSTANCE.get_or_init(|| wgpu::Instance::new(instance_descriptor())).clone() };''')
+          mark(d, 'let desc = devices.adapter_desc()?;', 'before instance')
+          guard(d, 'let desc = devices.adapter_desc()?;', 'DEVICE')
+          mark(d, 'let (device12, queue) = ready(adapter.request_device', 'before device')
+          mark(d, 'let read = SharedFence::new', 'before last fence')
+          guard(d, 'if matches!(self, Self::Untried) && !canvases.is_empty()', 'INTEROP')
+          mark(d, 'targets.paint(', 'before record')
+          mark(d, 'self.submit(encoder, scope)?;', 'before submit')
+          mark(d, 'self.context.Wait(&self.written.d3d11', 'after submit')
+          r = t / 'renderer.rs'
+          mark(r, 'let mesh = mesh::teapot(SEGMENTS);', 'before mesh')
+          guard(r, 'let mesh = mesh::teapot(SEGMENTS);', 'SHADER')
+          mark(r, 'let shader = device.create_shader_module', 'before shader')
+          mark(r, 'device.create_render_pipeline(', 'before pipeline')
+          mark(r, 'self.drawn = Some(*orbit);','pipelines ready')
+          subst(r, 'const SAMPLES: u32 = 4;', 'fn sample_count() -> u32 { if std::env::var_os("GPUI_SINGLE").is_some() { 1 } else { 4 } }')
+          r.write_text(r.read_text().replace('SAMPLES', 'sample_count()'))
+          subst(r, 'multisampled: Some(&targets.color),', 'multisampled: (sample_count() > 1).then_some(&targets.color),')
+          p = t / 'tests.rs'
+          mark(p, 'let cx = gpui::HeadlessAppContext::with_platform(', 'initializing text')
+          guard(p, 'let cx = gpui::HeadlessAppContext::with_platform(', 'TEXT')
+          mark(p, 'let font = include_bytes!', 'adding font')
+          mark(p, 'Ok(cx)\n}', 'headless ready')
+          subst(p, 'renderer.borrow().as_ref().unwrap().1.uniforms.destroy();','if std::env::var_os("GPUI_KEEP_BUFFER").is_none() { renderer.borrow().as_ref().unwrap().1.uniforms.destroy(); }')
+          main = t / 'main.rs'
+          for s in ['Drag to orbit \u00b7 Scroll to zoom', 'Reset view']:
+              subst(main, '.child("'+s+'")','.child(if std::env::var_os("GPUI_NO_LABELS").is_some() { "" } else { "'+s+'" })')
+          PYCODE
+          python -u pair_test.py controls
