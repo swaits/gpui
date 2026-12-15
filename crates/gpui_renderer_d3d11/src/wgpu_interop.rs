@@ -43,10 +43,13 @@ use windows::{
                 D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device, ID3D12DeviceChild, ID3D12Fence,
                 ID3D12Resource,
             },
-            Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
+            Dxgi::{
+                Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
+                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+            },
         },
     },
-    core::{Interface, Owned},
+    core::{Error as WinError, Interface, Owned},
 };
 
 use wgpu::hal::api::Dx12;
@@ -103,10 +106,11 @@ impl WgpuInteropState {
             .unwrap_or_else(|_| Err(anyhow!("wgpu canvas paint panicked")));
         if let Err(error) = result {
             interop.targets.clear();
-            if !interop
-                .device
-                .as_core()
-                .is_some_and(|device| device.is_valid())
+            if native_device_lost(&error)
+                || !interop
+                    .device
+                    .as_core()
+                    .is_some_and(|device| device.is_valid())
             {
                 *self = Self::Untried;
             }
@@ -227,14 +231,7 @@ impl WgpuInterop {
                 },
             );
             targets.transition_to_present(&mut encoder);
-            // A destroyed device can reject submission silently. A successful raw
-            // Signal alone would not prove the PRESENT transitions were scheduled.
-            self.queue
-                .submit([encoder.finish()])
-                .context("canvas submission rejected")?;
-            if let Some(error) = ready(scope.pop())? {
-                return Err(anyhow!("wgpu rejected the canvas commands: {error}"));
-            }
+            self.submit(encoder, scope)?;
             self.written_value += 1;
             // SAFETY: signal on the borrowed queue that accepted the transitions.
             // Only queue a wait on the same shared fence if that signal succeeded.
@@ -254,6 +251,16 @@ impl WgpuInterop {
             .as_core()
             .context("missing native device")?
             .check_is_valid()?;
+        Ok(())
+    }
+
+    fn submit(&self, encoder: wgpu::CommandEncoder, scope: wgpu::ErrorScopeGuard) -> Result<()> {
+        let submission = self.queue.submit([encoder.finish()]);
+        if let Some(error) = ready(scope.pop())? {
+            return Err(anyhow!("wgpu rejected the canvas commands: {error}"));
+        }
+        // A destroyed device can reject silently. Never signal without accepted transitions.
+        submission.context("canvas submission rejected")?;
         Ok(())
     }
 
@@ -393,6 +400,12 @@ fn adapter_luid(adapter: &wgpu::Adapter) -> Option<LUID> {
         .map(|desc| desc.AdapterLuid)
 }
 
+// Raw fence calls bypass wgpu. Wait can fail before submit updates device validity.
+fn native_device_lost(error: &anyhow::Error) -> bool {
+    let code = error.downcast_ref::<WinError>().map(WinError::code);
+    code == Some(DXGI_ERROR_DEVICE_REMOVED) || code == Some(DXGI_ERROR_DEVICE_RESET)
+}
+
 /// wgpu-core resolves its adapter and device futures at once; this polls one exactly once.
 fn ready<T>(future: impl Future<Output = T>) -> Result<T> {
     match pin!(future).poll(&mut TaskContext::from_waker(Waker::noop())) {
@@ -511,6 +524,7 @@ mod tests {
         enum Failure {
             DestroyDevice,
             DestroyDepth,
+            MissingPipeline,
             Panic,
         }
         let failure = Rc::new(Cell::new(None));
@@ -534,6 +548,9 @@ mod tests {
                         frame.render_pass(desc, |_| {});
                         depth.texture().destroy();
                     }
+                    Failure::MissingPipeline => {
+                        frame.render_pass(Default::default(), |pass| pass.draw(0..3, 0..1));
+                    }
                     Failure::Panic => panic!("canvas callback failed"),
                 }),
             };
@@ -543,6 +560,7 @@ mod tests {
         for cause in [
             Failure::DestroyDevice,
             Failure::DestroyDepth,
+            Failure::MissingPipeline,
             Failure::Panic,
         ] {
             failure.set(Some(cause));
@@ -551,6 +569,45 @@ mod tests {
             assert_eq!(pixel(&frame(&mut cx, window), 20, 20), WHITE);
             assert_eq!(calls.borrow().last(), Some(&(64, true)));
         }
+    }
+
+    #[test]
+    fn rejected_draw_reports_the_missing_pipeline() -> Result<()> {
+        let devices = crate::directx_devices::DirectXDevices::new()?;
+        let interop = WgpuInterop::new(&DirectXRendererDevices::new(&devices, true)?)?;
+        let (view, _srv) = interop.create_target(size(DevicePixels(4), DevicePixels(4)))?;
+        let scope = interop
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = interop.device.create_command_encoder(&Default::default());
+        encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Default::default(),
+                })],
+                ..Default::default()
+            })
+            .draw(0..3, 0..1);
+        let error = interop.submit(encoder, scope).unwrap_err();
+        assert!(
+            error.to_string().contains("pipeline must be set"),
+            "{error:#}"
+        );
+        assert!(!native_device_lost(&error));
+        Ok(())
+    }
+
+    #[test]
+    fn raw_fence_errors_identify_device_loss() {
+        for code in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
+            let error = WinError::from_hresult(code);
+            assert!(native_device_lost(&error.into()));
+        }
+        let error = WinError::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY);
+        assert!(!native_device_lost(&error.into()));
     }
 
     #[test]
