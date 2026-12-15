@@ -1964,6 +1964,11 @@ fn check_render_target_size(size: Size<DevicePixels>) -> Result<()> {
 
 #[cfg(any(test, feature = "headless-renderer"))]
 impl MetalHeadlessRenderer {
+    #[cfg(all(test, feature = "wgpu"))]
+    pub(crate) fn canvas_cache_is_empty(&self) -> bool {
+        self.renderer.canvases.is_empty()
+    }
+
     pub fn new() -> Result<Self> {
         let instance_buffer_pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
         let renderer = MetalRenderer::new_headless(instance_buffer_pool)?;
