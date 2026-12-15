@@ -3595,3 +3595,38 @@ mod tests {
         OwnedFd::from(file)
     }
 }
+
+#[cfg(test)]
+impl Globals {
+    pub(super) fn inert(
+        connection: &Connection,
+        executor: ForegroundExecutor,
+        frame_ping: Ping,
+    ) -> (Self, WaylandClientStatePtr) {
+        let backend = connection.backend().downgrade();
+        let globals = Self {
+            qh: connection.new_event_queue().handle(),
+            activation: None,
+            compositor: Proxy::inert(backend.clone()),
+            cursor_shape_manager: None,
+            data_device_manager: None,
+            primary_selection_manager: None,
+            wm_base: Proxy::inert(backend.clone()),
+            shm: Proxy::inert(backend.clone()),
+            seat: Proxy::inert(backend),
+            viewporter: None,
+            fractional_scale_manager: None,
+            decoration_manager: None,
+            layer_shell: None,
+            kde_blur_manager: None,
+            background_effects_manager: None,
+            text_input_manager: None,
+            gesture_manager: None,
+            dialog: None,
+            system_bell: None,
+            executor,
+            frame_ping,
+        };
+        (globals, WaylandClientStatePtr(Weak::new()))
+    }
+}
