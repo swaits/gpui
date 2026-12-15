@@ -1173,10 +1173,12 @@ impl WgpuRenderer {
             return false;
         };
 
-        if let Some(error) = self.last_surface_error.take().or_else(|| {
-            self.device_errors
-                .observe_error(&mut self.observed_error_generation)
-        }) {
+        if let Some(error) = self
+            .device_errors
+            .observe_error(&mut self.observed_error_generation)
+            .inspect(|_| core.canvases = Default::default())
+            .or_else(|| self.last_surface_error.take())
+        {
             self.failed_frame_count += 1;
             log::error!(
                 "GPU error during frame (failure {} of 10): {error}",
@@ -1231,6 +1233,7 @@ impl WgpuRenderer {
             core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
         {
             log::error!("{error:#}");
+            self.needs_redraw |= self.device_errors.device_lost();
             return false;
         }
 
@@ -1486,9 +1489,20 @@ impl WgpuRendererCore {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
-        // Every fallible step of the frame is behind us, so each canvas's callback runs exactly
-        // once per frame recorded, and its commands precede the pass that samples its target.
-        self.paint_canvases(scene, &mut encoder);
+        // Keep targets local until submission succeeds. An error or unwind after a
+        // callback ran must force every canvas to initialize its target on retry.
+        let mut canvases = std::mem::take(&mut self.canvases);
+        if !scene.gpu_canvases.is_empty() || !canvases.is_empty() {
+            let resources = self.resources();
+            canvases.paint(
+                &scene.gpu_canvases,
+                &resources.device,
+                &resources.queue,
+                &mut encoder,
+                self.max_texture_size,
+                |view| self.create_texture_bind_group("wgpu_canvas_bind_group", view),
+            );
+        }
         let depth_view = &self
             .depth_texture
             .as_ref()
@@ -1633,8 +1647,7 @@ impl WgpuRendererCore {
                             continue;
                         };
                         for index in range {
-                            let Some(target) = self.canvases.get(&scene.gpu_canvases[index].id)
-                            else {
+                            let Some(target) = canvases.get(&scene.gpu_canvases[index].id) else {
                                 continue;
                             };
                             let instance = binding.first_instance + index as u32;
@@ -1653,28 +1666,19 @@ impl WgpuRendererCore {
             }
         }
 
-        self.resources()
-            .queue
-            .submit(std::iter::once(encoder.finish()));
-        Ok(())
-    }
-
-    /// Calls each GPU canvas's paint into its target, recording on `encoder`.
-    fn paint_canvases(&mut self, scene: &Scene, encoder: &mut wgpu::CommandEncoder) {
-        if scene.gpu_canvases.is_empty() && self.canvases.is_empty() {
-            return;
+        let submission = self.resources().queue.submit([encoder.finish()]);
+        // Browser WebGPU never returns an index. Its errors arrive asynchronously
+        // through the device callback and invalidate targets on the next draw.
+        if submission.is_none() && self.adapter_info.backend != wgpu::Backend::BrowserWebGpu {
+            // A destroyed device signals loss only when polling finds the queue idle.
+            #[cfg(not(target_family = "wasm"))]
+            if let Ok(wgpu::PollStatus::Poll) = self.resources.device.poll(wgpu::PollType::Poll) {
+                self.atlas.schedule_reclaim_poll();
+            }
+            anyhow::bail!("GPU rejected frame submission");
         }
-        let mut canvases = std::mem::take(&mut self.canvases);
-        let resources = self.resources();
-        canvases.paint(
-            &scene.gpu_canvases,
-            &resources.device,
-            &resources.queue,
-            encoder,
-            self.max_texture_size,
-            |view| self.create_texture_bind_group("wgpu_canvas_bind_group", view),
-        );
         self.canvases = canvases;
+        Ok(())
     }
 
     /// The sprites that draw the GPU canvases' targets, one per canvas in scene order.
@@ -2655,6 +2659,10 @@ impl QueryPool {
 impl WgpuHeadlessRenderer {
     pub fn new() -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
+        Ok(Self::from_context(context, target_format))
+    }
+
+    fn from_context(context: WgpuContext, target_format: wgpu::TextureFormat) -> Self {
         // The device may be shared with earlier renderers; observe only errors raised from
         // here on, including any while this renderer builds its pipelines.
         let observed_error_generation = context.errors().current_generation();
@@ -2668,14 +2676,14 @@ impl WgpuHeadlessRenderer {
             wgpu::CompositeAlphaMode::Opaque,
         );
 
-        Ok(Self {
+        Self {
             context,
             core,
             render_target: None,
             observed_error_generation,
             #[cfg(feature = "bench-support")]
             gpu_frame_profiler,
-        })
+        }
     }
 
     fn ensure_render_target(&mut self, size: Size<DevicePixels>) -> anyhow::Result<()> {
@@ -2731,6 +2739,7 @@ impl WgpuHeadlessRenderer {
             .errors()
             .observe_error(&mut self.observed_error_generation)
         {
+            self.core.canvases = Default::default();
             anyhow::bail!("GPU error during headless rendering: {error}");
         }
         Ok(())
@@ -2775,8 +2784,11 @@ impl WgpuHeadlessRenderer {
                 profiler.passes_per_frame.pop();
             }
         }
-        result?;
-        Ok(())
+        if result.is_err() {
+            // Report the device diagnostic with this frame, before the next retry.
+            self.check_gpu_errors()?;
+        }
+        result
     }
 
     /// Copies the current render target back to the CPU. Dimensions come from the
@@ -3403,6 +3415,91 @@ mod tests {
             renderer.render_scene(&two, device_size(32, 32))?;
             assert_eq!(calls.borrow().len(), 2);
             assert_eq!(renderer.core.canvases.len(), 2);
+            Ok(())
+        }
+
+        #[test]
+        fn rejected_canvas_commands_force_every_target_to_be_redrawn() -> anyhow::Result<()> {
+            // Keep deliberate device errors out of the shared headless device.
+            let (context, format) = WgpuContext::create_headless()?;
+            let mut renderer = WgpuHeadlessRenderer::from_context(context, format);
+            let paint = |invalid| {
+                wgpu_canvas("canvas", move |frame| {
+                    if frame.new_target {
+                        let mut pass =
+                            frame
+                                .encoder
+                                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: frame.target,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(GREEN),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                        depth_slice: None,
+                                    })],
+                                    ..Default::default()
+                                });
+                        if invalid {
+                            pass.draw(0..3, 0..1); // No pipeline.
+                        }
+                    }
+                })
+                .into_element()
+                .paint_callback()
+            };
+            let good = paint(false);
+            let frame = |first: &Rc<dyn Any>| {
+                scene([
+                    canvas("a", bounds(0., 0., 8.), first).into(),
+                    canvas("b", bounds(8., 0., 8.), &good).into(),
+                ])
+            };
+            let size = device_size(16, 8);
+            for scoped in [true, false] {
+                let scope = scoped.then(|| {
+                    renderer
+                        .context
+                        .device
+                        .push_error_scope(wgpu::ErrorFilter::Validation)
+                });
+                let rejected = renderer.render_scene(&frame(&paint(true)), size);
+                if let Some(scope) = scope {
+                    assert!(gpui::block_on(scope.pop()).is_some());
+                }
+                let image = renderer.render_scene_to_image(&frame(&good), size)?;
+                assert_eq!(rgb(&image, 4, 4), [0, 255, 0]);
+                assert_eq!(rgb(&image, 12, 4), [0, 255, 0]);
+                assert!(rejected.is_err());
+                renderer.render_scene(&Scene::default(), size)?;
+            }
+
+            // A caller's validation error handler can unwind after painting finishes.
+            renderer
+                .context
+                .device
+                .on_uncaptured_error(Arc::new(|_| panic!("validation")));
+            let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                renderer.render_scene(&frame(&paint(true)), size)
+            }));
+            assert!(unwind.is_err());
+            assert!(renderer.core.canvases.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn destroying_a_canvas_device_signals_loss() -> anyhow::Result<()> {
+            let (context, format) = WgpuContext::create_headless()?;
+            let mut renderer = WgpuHeadlessRenderer::from_context(context, format);
+            let destroy = wgpu_canvas("canvas", |frame| frame.device.destroy())
+                .into_element()
+                .paint_callback();
+            let frame = scene([canvas("a", bounds(0., 0., 8.), &destroy).into()]);
+            let result = renderer.render_scene(&frame, device_size(8, 8));
+            assert!(renderer.context.device_lost());
+            assert!(result.is_err());
+            assert!(renderer.core.canvases.is_empty());
             Ok(())
         }
 
