@@ -85,9 +85,8 @@ classify() {
         crates/gpui_renderer_wgpu/*) natives; linux=true web=true ;;
         crates/gpui_platform_web/*) natives; web=true ;;
 
-        # Examples, integration tests and benches only build on the native
-        # hosts, apart from the smoke example.
-        crates/gpui_platform/examples/*) natives; linux=true windows=true ;;
+        # Platform smokes also build examples and the opt-in canvas tests.
+        crates/gpui_platform/examples/* | crates/gpui_platform/tests/wgpu_canvas*.rs) natives; linux=true windows=true ;;
         crates/*/examples/* | crates/*/tests/* | crates/*/benches/*) natives ;;
 
         # Every other crate is shared by all platforms.
