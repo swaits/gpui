@@ -2160,6 +2160,7 @@ mod tests {
     #[cfg(feature = "bench-support")]
     #[test]
     fn benchmark_collector_ignores_draws_from_other_threads() {
+        let _trace_test_guard = TraceTestGuard::new();
         let _scope = trace_scope();
         let window_id = WindowId::from(0xB3AC);
         let mut local = FrameTimingCollector::for_current_thread();
