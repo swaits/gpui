@@ -5,7 +5,7 @@
 mod canvas_frame;
 mod metal_atlas;
 #[cfg(feature = "wgpu")]
-pub mod metal_canvas;
+mod metal_canvas;
 mod metal_renderer;
 
 pub use metal_renderer::*;

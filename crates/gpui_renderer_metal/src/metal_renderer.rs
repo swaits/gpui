@@ -1,6 +1,9 @@
 use crate::metal_atlas::MetalAtlas;
 #[cfg(feature = "wgpu")]
-use crate::{canvas_frame::paint_frame, metal_canvas::MetalCanvas};
+use crate::{
+    canvas_frame::paint_frame,
+    metal_canvas::{MetalCanvas, MetalCanvasDevice},
+};
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -158,7 +161,7 @@ pub struct MetalRenderer {
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     /// wgpu on this renderer's device and queue, made on the first canvas.
     #[cfg(feature = "wgpu")]
-    canvas_device: Option<crate::metal_canvas::MetalCanvasDevice>,
+    canvas_device: Option<MetalCanvasDevice>,
     /// The textures of the canvases painted in the last frame, by element id.
     #[cfg(feature = "wgpu")]
     canvases: FxHashMap<GlobalElementId, MetalCanvas>,
@@ -477,14 +480,11 @@ impl MetalRenderer {
     }
 
     /// The wgpu device and queue on this renderer's Metal device and command
-    /// queue, made on first use and kept for the renderer's life.
+    /// queue. The renderer recreates it on demand after device loss.
     #[cfg(feature = "wgpu")]
-    pub fn canvas_device(&mut self) -> Result<&crate::metal_canvas::MetalCanvasDevice> {
+    pub(crate) fn canvas_device(&mut self) -> Result<&MetalCanvasDevice> {
         if self.canvas_device.is_none() {
-            self.canvas_device = Some(crate::metal_canvas::MetalCanvasDevice::new(
-                &self.device,
-                &self.command_queue,
-            )?);
+            self.canvas_device = Some(MetalCanvasDevice::new(&self.device, &self.command_queue)?);
         }
         self.canvas_device.as_ref().context("canvas device")
     }
@@ -513,7 +513,17 @@ impl MetalRenderer {
         };
         match result {
             Ok(()) => self.canvases = targets,
-            Err(error) => log::error!("painting GPU canvases: {error:#}"),
+            Err(error) => {
+                // A rejected frame can also be a validation error on a live device.
+                if self.canvas_device.as_ref().is_some_and(|gpu| {
+                    gpu.device()
+                        .as_core()
+                        .is_some_and(|device| !device.is_valid())
+                }) {
+                    self.canvas_device = None;
+                }
+                log::error!("painting GPU canvases: {error:#}");
+            }
         }
     }
 
@@ -522,7 +532,7 @@ impl MetalRenderer {
     /// faded by `opacity`, like an image. The caller sets the batch's viewport
     /// depth as for every other non-quad batch, which keeps painter order.
     #[cfg(feature = "wgpu")]
-    pub(crate) fn draw_canvas(
+    fn draw_canvas(
         &self,
         texture: &ProtocolObject<dyn MTLTexture>,
         bounds: Bounds<ScaledPixels>,
