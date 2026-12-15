@@ -1619,6 +1619,12 @@ mod tests {
     }
 
     #[test]
+    fn gpu_canvas_debug_includes_its_element_id() {
+        let canvas = gpu_canvas(0., "diagnostic-canvas");
+        assert!(format!("{canvas:?}").contains("id: diagnostic-canvas"));
+    }
+
+    #[test]
     fn overlapping_gpu_canvases_share_a_draw_order() {
         let mut scene = Scene::default();
         scene.insert_primitive(gpu_canvas(0., "a"));
