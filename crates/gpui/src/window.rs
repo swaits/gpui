@@ -6007,12 +6007,19 @@ impl Window {
         }
         self.with_element_opacity(style.opacity, |window| {
             style.paint(bounds, window, cx, |window, _| {
-                let bounds = window.snap_bounds(bounds);
+                let snapped_bounds = window.snap_bounds(bounds);
+                let corner_radii = style
+                    .corner_radii
+                    .to_pixels(window.rem_size())
+                    .clamp_radii_for_quad_size(bounds.size);
+                let corner_radii =
+                    window.snap_corner_radii(corner_radii, bounds.size, snapped_bounds.size);
                 let content_mask = window.snapped_content_mask();
                 window.next_frame.scene.insert_primitive(crate::GpuCanvas {
                     order: 0,
-                    bounds,
+                    bounds: snapped_bounds,
                     content_mask,
+                    corner_radii,
                     opacity: window.element_opacity(),
                     scale_factor: window.scale_factor(),
                     id: id.clone(),

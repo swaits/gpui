@@ -1045,7 +1045,7 @@ impl MetalRenderer {
                                 texture,
                                 canvas.bounds,
                                 canvas.content_mask,
-                                Corners::default(),
+                                canvas.corner_radii,
                                 canvas.opacity,
                                 &command_encoder,
                             );

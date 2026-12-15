@@ -116,6 +116,48 @@ fn assert_pixel(image: &BgraImage, x: u32, y: u32, want: [u8; 3]) {
     );
 }
 
+#[test]
+fn rounded_canvas_matches_rounded_quad() -> Result<()> {
+    let seen = Rc::<Cell<Seen>>::default();
+    let mut harness = Harness::open(move |_| {
+        let rounded_canvas = canvas("rounded", GREEN, &seen)
+            .size_full()
+            .rounded(px(100.))
+            .rounded_tl(px(7.));
+        let quad = placed(72., 8., 29., 23.5)
+            .bg(rgb(0x00ff00))
+            .rounded(px(100.))
+            .rounded_tl(px(7.));
+        div()
+            .child(placed(8., 8., 29., 23.5).child(rounded_canvas))
+            .child(quad)
+            .into_any_element()
+    })?;
+    for scale in [1., 1.25, 1.5, 1.75] {
+        harness
+            .0
+            .simulate_window_scale_factor_change(harness.1, scale);
+        let image = harness.frame()?;
+        let left = (8. * scale) as u32;
+        let top = (8. * scale) as u32;
+        let offset = (64. * scale) as u32;
+        assert_pixel(&image, left, top, BACKGROUND);
+        assert_pixel(&image, left + 12, top + 12, [0, 255, 0]);
+        let stride = image.size().width.0 as u32;
+        for y in top..top + (24. * scale) as u32 {
+            for x in left..left + (30. * scale) as u32 {
+                let index = (y * stride + x) as usize;
+                assert_eq!(
+                    image.pixels()[index],
+                    image.pixels()[index + offset as usize],
+                    "scale {scale}, canvas pixel ({x}, {y}) differs from quad"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Applying alpha twice darkens the color. Losing opacity leaves it too strong.
 #[test]
 fn straight_alpha_combines_with_ancestor_and_element_opacity() -> Result<()> {
