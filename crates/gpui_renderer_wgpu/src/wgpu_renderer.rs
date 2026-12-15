@@ -214,6 +214,11 @@ struct CachedTextureBindGroup {
     bind_group: wgpu::BindGroup,
 }
 
+enum SubmittedFrame {
+    Complete,
+    WithoutCanvases,
+}
+
 struct WgpuRendererCore {
     resources: WgpuResources,
     atlas: Arc<WgpuAtlas>,
@@ -1229,14 +1234,25 @@ impl WgpuRenderer {
             format: Some(SurfaceFormats::of(&self.surface_config).view),
             ..Default::default()
         });
-        if let Err(error) =
-            core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
-        {
-            log::error!("{error:#}");
-            self.device_errors
-                .check_device_after_frame_error(&core.resources.device);
-            self.needs_redraw |= self.device_errors.device_lost();
-            return false;
+        match core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None) {
+            Ok(SubmittedFrame::Complete) => {}
+            Ok(SubmittedFrame::WithoutCanvases) => {
+                // Report the rejection here so it doesn't count against the next frame.
+                let error = self
+                    .device_errors
+                    .observe_error(&mut self.observed_error_generation);
+                log::error!(
+                    "GPU rejected frame submission; presenting without canvases. {}",
+                    error.unwrap_or_default()
+                );
+            }
+            Err(error) => {
+                log::error!("{error:#}");
+                self.device_errors
+                    .check_device_after_frame_error(&core.resources.device);
+                self.needs_redraw |= self.device_errors.device_lost();
+                return false;
+            }
         }
 
         core.resources.queue.present(frame);
@@ -1410,7 +1426,7 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
-    ) -> Result<()> {
+    ) -> Result<SubmittedFrame> {
         anyhow::ensure!(
             size.width.0 > 0 && size.height.0 > 0,
             "invalid render target size: {size:?}"
@@ -1451,7 +1467,7 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
-    ) -> Result<()> {
+    ) -> Result<SubmittedFrame> {
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
@@ -1485,12 +1501,13 @@ impl WgpuRendererCore {
         self.prepare_texture_bind_groups(scene);
         self.ensure_depth_texture(size);
         anyhow::ensure!(self.depth_texture.is_some(), "depth texture missing");
-        let mut encoder =
-            self.resources()
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("main_encoder"),
-                });
+        let device = &self.resources.device;
+        let new_encoder = || {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("main_encoder"),
+            })
+        };
+        let mut encoder = new_encoder();
         // Keep targets local until submission succeeds. An error or unwind after a
         // callback ran must force every canvas to initialize its target on retry.
         let mut canvases = std::mem::take(&mut self.canvases);
@@ -1519,7 +1536,7 @@ impl WgpuRendererCore {
         // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
 
-        {
+        let mut submit = |mut encoder: wgpu::CommandEncoder, canvases: &crate::CanvasTargets<_>| {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
                 timestamp_writes: queries
@@ -1674,24 +1691,37 @@ impl WgpuRendererCore {
                     PrimitiveBatch::NativeViews(_) => {}
                 }
             }
-            if let Some(queries) = queries {
+            if let Some(queries) = queries.take() {
                 queries.pass_ending(&mut pass);
             }
-        }
+            drop(pass);
+            anyhow::Ok(self.resources.queue.submit([encoder.finish()]))
+        };
 
-        let submission = self.resources().queue.submit([encoder.finish()]);
+        let submission = submit(encoder, &canvases)?;
         // Browser WebGPU never returns an index. Its errors arrive asynchronously
         // through the device callback and invalidate targets on the next draw.
         if submission.is_none() && self.adapter_info.backend != wgpu::Backend::BrowserWebGpu {
             // A destroyed device signals loss only when polling finds the queue idle.
             #[cfg(not(target_family = "wasm"))]
-            if let Ok(wgpu::PollStatus::Poll) = self.resources.device.poll(wgpu::PollType::Poll) {
+            if let Ok(wgpu::PollStatus::Poll) = device.poll(wgpu::PollType::Poll) {
                 self.atlas.schedule_reclaim_poll();
+            }
+            // Only replay GPUI's pass. The callbacks and their targets belong to
+            // the rejected submission, and the instance bindings are still valid.
+            if cfg!(not(target_family = "wasm"))
+                && !canvases.is_empty()
+                && device.as_core().is_some_and(|device| device.is_valid())
+            {
+                canvases.clear();
+                if submit(new_encoder(), &canvases)?.is_some() {
+                    return Ok(SubmittedFrame::WithoutCanvases);
+                }
             }
             anyhow::bail!("GPU rejected frame submission");
         }
         self.canvases = canvases;
-        Ok(())
+        Ok(SubmittedFrame::Complete)
     }
 
     /// The sprites that draw the GPU canvases' targets, one per canvas in scene order.
@@ -2799,11 +2829,21 @@ impl WgpuHeadlessRenderer {
         };
         let result = self
             .core
-            .render_frame(scene, &view, size, wgpu::Color::BLACK, queries);
+            .render_frame(scene, &view, size, wgpu::Color::BLACK, queries)
+            .and_then(|frame| match frame {
+                SubmittedFrame::Complete => Ok(()),
+                SubmittedFrame::WithoutCanvases => anyhow::bail!("GPU rejected frame submission"),
+            });
         #[cfg(feature = "bench-support")]
         if result.is_err() && recorded_frame {
             if let Some(profiler) = &mut self.gpu_frame_profiler {
-                profiler.passes_per_frame.pop();
+                let passes = profiler.passes_per_frame.pop().unwrap_or_default();
+                if let Some(pool) = &mut profiler.timestamps {
+                    pool.reserved -= 2 * passes;
+                }
+                if let Some(pool) = &mut profiler.pass_statistics {
+                    pool.reserved -= passes;
+                }
             }
         }
         if result.is_err() {
@@ -3444,9 +3484,12 @@ mod tests {
             // Keep deliberate device errors out of the shared headless device.
             let (context, format) = WgpuContext::create_headless()?;
             let mut renderer = WgpuHeadlessRenderer::from_context(context, format);
+            let calls = Rc::new(RefCell::new(Vec::new()));
             let paint = |invalid| {
+                let calls = calls.clone();
                 wgpu_canvas("canvas", move |frame| {
-                    if frame.new_target {
+                    calls.borrow_mut().push((invalid, frame.new_target));
+                    if invalid || frame.new_target {
                         let desc = WgpuCanvasPassDescriptor {
                             load: wgpu::LoadOp::Clear(GREEN),
                             ..Default::default()
@@ -3462,30 +3505,66 @@ mod tests {
                 .paint_callback()
             };
             let good = paint(false);
-            let frame = |first: &Rc<dyn Any>| {
+            let bad = paint(true);
+            let frame = |first: &Rc<dyn Any>, x| {
                 scene([
+                    solid_quad(0., 0., 16., 8., gpui::blue()).into(),
                     canvas("a", bounds(0., 0., 8.), first).into(),
                     canvas("b", bounds(8., 0., 8.), &good).into(),
+                    solid_quad(x, 0., 2., 2., gpui::red()).into(),
                 ])
             };
             let size = device_size(16, 8);
             for scoped in [true, false] {
-                let scope = scoped.then(|| {
-                    renderer
-                        .context
-                        .device
-                        .push_error_scope(wgpu::ErrorFilter::Validation)
-                });
-                let rejected = renderer.render_scene(&frame(&paint(true)), size);
-                if let Some(scope) = scope {
-                    assert!(gpui::block_on(scope.pop()).is_some());
-                }
-                let image = renderer.render_scene_to_image(&frame(&good), size)?;
+                let image = renderer.render_scene_to_image(&frame(&good, 0.), size)?;
                 assert_eq!(rgb(&image, 4, 4), [0, 255, 0]);
                 assert_eq!(rgb(&image, 12, 4), [0, 255, 0]);
-                assert!(rejected.is_err());
-                assert!(!renderer.context.device_lost());
+                assert_eq!(calls.take(), [(false, true); 2]);
+                for x in 0..10 {
+                    let scope = scoped.then(|| {
+                        renderer
+                            .context
+                            .device
+                            .push_error_scope(wgpu::ErrorFilter::Validation)
+                    });
+                    let rejected = renderer.render_scene(&frame(&bad, x as f32), size);
+                    if let Some(scope) = scope {
+                        assert!(gpui::block_on(scope.pop()).is_some());
+                    }
+                    let error = rejected.unwrap_err().to_string();
+                    assert!(!renderer.context.device_lost());
+                    if scoped {
+                        assert_eq!(error, "GPU rejected frame submission");
+                    } else {
+                        assert!(
+                            error.contains("GPU error during headless rendering"),
+                            "{error}"
+                        );
+                    }
+                    assert!(renderer.core.canvases.is_empty());
+                    assert_eq!(calls.take(), [(true, x != 0), (false, x != 0)]);
+                    // Headless callers still get the error. Inspect what a window would present.
+                    let image = renderer.read_image()?;
+                    assert_eq!(rgb(&image, x, 1), [255, 0, 0]);
+                    assert_eq!(rgb(&image, 4, 4), [0, 0, 255]);
+                    assert_eq!(rgb(&image, 12, 4), [0, 0, 255]);
+                }
+                let image = renderer.render_scene_to_image(&frame(&good, 0.), size)?;
+                assert_eq!(calls.take(), [(false, true); 2]);
+                assert_eq!(rgb(&image, 4, 4), [0, 255, 0]);
+                assert_eq!(rgb(&image, 12, 4), [0, 255, 0]);
                 renderer.render_scene(&Scene::default(), size)?;
+                #[cfg(feature = "bench-support")]
+                if let Some(profiler) = &renderer.gpu_frame_profiler {
+                    assert_eq!(profiler.passes_per_frame, [1]);
+                    if let Some(pool) = &profiler.timestamps {
+                        assert_eq!(pool.reserved, 2);
+                    }
+                    if let Some(pool) = &profiler.pass_statistics {
+                        assert_eq!(pool.reserved, 1);
+                    }
+                    renderer.take_gpu_stats()?;
+                }
             }
 
             // A caller's validation error handler can unwind after painting finishes.
@@ -3494,7 +3573,7 @@ mod tests {
                 .device
                 .on_uncaptured_error(Arc::new(|_| panic!("validation")));
             let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                renderer.render_scene(&frame(&paint(true)), size)
+                renderer.render_scene(&frame(&bad, 0.), size)
             }));
             assert!(unwind.is_err());
             assert!(renderer.core.canvases.is_empty());
