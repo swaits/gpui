@@ -668,10 +668,11 @@ impl Primitive {
         }
     }
 
-    fn transformation(&self) -> TransformationMatrix {
-        match self {
-            Primitive::MonochromeSprite(sprite) => sprite.transformation,
-            Primitive::SubpixelSprite(sprite) => sprite.transformation,
+    fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
+        let bounds = *self.bounds();
+        let bounds = match self {
+            Primitive::MonochromeSprite(sprite) => sprite.transformation.transform_bounds(bounds),
+            Primitive::SubpixelSprite(sprite) => sprite.transformation.transform_bounds(bounds),
             Primitive::Shadow(_)
             | Primitive::Quad(_)
             | Primitive::Path(_)
@@ -679,14 +680,9 @@ impl Primitive {
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
             | Primitive::GpuCanvas(_)
-            | Primitive::NativeView(_) => TransformationMatrix::unit(),
-        }
-    }
-
-    fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
-        self.transformation()
-            .transform_bounds(*self.bounds())
-            .intersect(&self.content_mask().bounds)
+            | Primitive::NativeView(_) => bounds,
+        };
+        bounds.intersect(&self.content_mask().bounds)
     }
 
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
