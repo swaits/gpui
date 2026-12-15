@@ -55,10 +55,10 @@ use windows::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
                 },
-                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
-                IDXGISwapChain1,
+                DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE,
+                DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
+                IDXGIDevice, IDXGIFactory6, IDXGISwapChain1,
             },
         },
     },
@@ -192,6 +192,11 @@ struct DirectComposition {
 }
 
 impl DirectXRendererDevices {
+    pub(crate) fn adapter_desc(&self) -> windows::core::Result<DXGI_ADAPTER_DESC1> {
+        // SAFETY: the adapter remains borrowed while GetDesc1 fills a plain descriptor.
+        unsafe { self.adapter.GetDesc1() }
+    }
+
     pub(crate) fn new(
         directx_devices: &DirectXDevices,
         disable_direct_composition: bool,
@@ -501,12 +506,7 @@ impl D3D11Renderer {
         #[cfg(feature = "wgpu")]
         {
             let devices = self.devices.as_ref().context("devices missing")?;
-            self.wgpu.paint(
-                &devices.adapter,
-                &devices.device,
-                &devices.device_context,
-                &scene.gpu_canvases,
-            );
+            self.wgpu.paint(devices, &scene.gpu_canvases);
         }
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(&clear_color, depth_scale)?;
@@ -1036,7 +1036,7 @@ impl D3D11Renderer {
     /// Returns the specifications of the GPU used by this renderer.
     pub fn gpu_specs(&self) -> Result<GpuSpecs> {
         let devices = self.devices.as_ref().context("devices missing")?;
-        let desc = unsafe { devices.adapter.GetDesc1() }?;
+        let desc = devices.adapter_desc()?;
         let is_software_emulated = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
         let device_name = String::from_utf16_lossy(&desc.Description)
             .trim_matches(char::from(0))
