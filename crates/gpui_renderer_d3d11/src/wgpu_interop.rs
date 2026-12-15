@@ -424,7 +424,7 @@ mod tests {
         wgpu_canvas(id, move |frame| {
             calls
                 .borrow_mut()
-                .push((frame.size.width.0, frame.new_target));
+                .push((frame.size().width.0, frame.new_target()));
             let [r, g, b, a] = color.get().map(|c| f64::from(c) / 255.0);
             let desc = WgpuCanvasPassDescriptor {
                 load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
@@ -520,7 +520,7 @@ mod tests {
             let element = match mode.get() {
                 None => canvas("map", &Rc::new(Cell::new(WHITE)), &recorded),
                 Some(failure) => wgpu_canvas("map", move |frame| match failure {
-                    Failure::DestroyDevice => frame.device.destroy(),
+                    Failure::DestroyDevice => frame.device().destroy(),
                     Failure::DestroyDepth => {
                         let depth = frame.depth_stencil();
                         let desc = WgpuCanvasPassDescriptor {

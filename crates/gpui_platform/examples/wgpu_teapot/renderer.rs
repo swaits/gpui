@@ -304,11 +304,11 @@ impl TeapotRenderer {
     }
 
     pub(crate) fn render(&mut self, frame: &mut WgpuCanvasFrame, orbit: &Orbit) {
-        let size = [frame.size.width.0 as u32, frame.size.height.0 as u32];
+        let size = [frame.size().width.0 as u32, frame.size().height.0 as u32];
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
-            self.targets = Some(Self::make_targets(frame.device, size));
+            self.targets = Some(Self::make_targets(frame.device(), size));
         }
-        frame.queue.write_buffer(
+        frame.queue().write_buffer(
             &self.uniforms,
             0,
             &Self::scene_bytes(&self.framing, CANVAS_FORMAT, orbit, size),

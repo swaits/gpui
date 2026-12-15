@@ -73,9 +73,9 @@ impl Probe {
         let probe = self.clone();
         wgpu_canvas(id, move |frame| {
             let (draws, new, ..) = probe.seen.get();
-            let size = (frame.size.width.0 as u32, frame.size.height.0 as u32);
-            let new = new + frame.new_target as u32;
-            probe.seen.set((draws + 1, new, size, frame.scale_factor));
+            let size = (frame.size().width.0 as u32, frame.size().height.0 as u32);
+            let new = new + frame.new_target() as u32;
+            probe.seen.set((draws + 1, new, size, frame.scale_factor()));
             record(frame, probe.paint.get());
         })
     }
@@ -86,7 +86,7 @@ impl Probe {
 }
 
 fn record(frame: &mut WgpuCanvasFrame, paint: Paint) {
-    let device = frame.device;
+    let device = frame.device();
     let (color, stencil) = match paint {
         Paint::Keep => return,
         Paint::Clear(color) => (color, None),
@@ -145,7 +145,7 @@ fn record(frame: &mut WgpuCanvasFrame, paint: Paint) {
         })
     });
     let depth = stencil.map(|_| frame.depth_stencil());
-    let (width, height) = (frame.size.width.0 as u32, frame.size.height.0 as u32);
+    let (width, height) = (frame.size().width.0 as u32, frame.size().height.0 as u32);
     let stencil_load = match paint {
         Paint::UseMark => LoadOp::Load,
         _ => LoadOp::Clear(0),

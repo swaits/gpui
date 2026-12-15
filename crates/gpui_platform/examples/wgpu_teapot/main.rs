@@ -44,10 +44,10 @@ impl TeapotView {
             let mut cached = renderer.borrow_mut();
             if cached
                 .as_ref()
-                .is_none_or(|(device, _)| device != frame.device)
+                .is_none_or(|(device, _)| device != frame.device())
             {
-                let teapot = TeapotRenderer::new(frame.device);
-                *cached = Some((frame.device.clone(), teapot));
+                let teapot = TeapotRenderer::new(frame.device());
+                *cached = Some((frame.device().clone(), teapot));
             }
             if let Some((_, teapot)) = cached.as_mut() {
                 teapot.render(frame, &orbit);

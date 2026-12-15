@@ -17,7 +17,7 @@ Give each canvas a stable ID within its parent. A canvas fills the space you
 give it through layout. For pointer input, attach a listener to an enclosing
 `div`, update the view state there and call `cx.notify()`. Use the canvas
 bounds to convert window coordinates to local coordinates. GPUI measures
-layout in logical pixels. The texture dimensions in `frame.size` are physical
+layout in logical pixels. The texture dimensions in `frame.size()` are physical
 pixels.
 
 ## Draw one frame {#draw-one-frame}
@@ -44,7 +44,7 @@ fn draw(frame: &mut WgpuCanvasFrame, pipeline: &wgpu::RenderPipeline) {
 
 Use `Default::default()` to clear to transparent black. To draw over previous
 contents, set `load` to `wgpu::LoadOp::Load`. To reuse the entire previous
-frame, skip the pass when `frame.new_target` is false.
+frame, skip the pass when `frame.new_target()` is false.
 
 Build the color pipeline with `CANVAS_FORMAT`. For an opaque canvas, clear
 with alpha 1 and write alpha 1. For transparency, supply straight alpha.
@@ -63,13 +63,13 @@ discards the samples. In this mode `load` applies to the multisampled view.
 ## Keep state across frames {#keep-state-across-frames}
 
 Keep shaders, pipelines and static geometry on the view. Build them on first
-paint with `frame.device` and rebuild them if the device changes. Use
-`frame.queue` for uploads. For offscreen work, create your own command encoder
-with `frame.device` and submit to `frame.queue` before returning from paint.
+paint with `frame.device()` and rebuild them if the device changes. Use
+`frame.queue()` for uploads. For offscreen work, create your own command encoder
+with `frame.device()` and submit to `frame.queue()` before returning from paint.
 GPUI submits the canvas passes afterward.
 
-When `frame.new_target` is true, recreate any resources that depend on the
-target size. Use the actual `frame.size` for aspect ratio and viewport
+When `frame.new_target()` is true, recreate any resources that depend on the
+target size. Use the actual `frame.size()` for aspect ratio and viewport
 calculations. Keep the frame references inside the callback.
 
 A cached view can paint again without rebuilding its element tree. Advance

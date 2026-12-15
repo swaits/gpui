@@ -31,9 +31,9 @@ fn canvas(id: impl Into<ElementId>, color: [f64; 4], seen: &Rc<Cell<Seen>>) -> W
     wgpu_canvas(id, move |frame| {
         let mut now = seen.get();
         now.calls += 1;
-        now.new_targets += u32::from(frame.new_target);
-        now.longest_side = frame.size.width.0.max(frame.size.height.0) as u32;
-        now.device_limit = frame.device.limits().max_texture_dimension_2d;
+        now.new_targets += u32::from(frame.new_target());
+        now.longest_side = frame.size().width.0.max(frame.size().height.0) as u32;
+        now.device_limit = frame.device().limits().max_texture_dimension_2d;
         seen.set(now);
         let [r, g, b, a] = color;
         let desc = WgpuCanvasPassDescriptor {

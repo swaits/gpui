@@ -78,25 +78,59 @@ impl<'a> WgpuCanvasPass<'a> for wgpu::RenderPass<'a> {
 /// let _ = frame.encoder;
 /// # }
 /// ```
+///
+/// The target size is read-only so cached depth attachments always match it.
+///
+/// ```compile_fail,E0616
+/// # use gpui_renderer_wgpu::WgpuCanvasFrame;
+/// # fn paint(frame: &mut WgpuCanvasFrame) {
+/// frame.size.width.0 /= 2;
+/// # }
+/// ```
 pub struct WgpuCanvasFrame<'a> {
-    /// The wgpu device for this canvas. Rebuild cached resources if it changes.
-    pub device: &'a wgpu::Device,
-    /// Use this queue for uploads and submit any offscreen work before returning from paint.
-    pub queue: &'a wgpu::Queue,
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
     encoder: &'a mut wgpu::CommandEncoder,
     target: &'a wgpu::TextureView,
-    /// Actual target size in physical pixels. Use this for the viewport and aspect ratio.
-    pub size: Size<DevicePixels>,
-    /// Physical pixels per logical pixel.
-    pub scale_factor: f32,
-    /// True when the canvas target was just allocated and has no previous contents.
-    pub new_target: bool,
+    size: Size<DevicePixels>,
+    scale_factor: f32,
+    new_target: bool,
     depth_stencil: &'a mut Option<wgpu::TextureView>,
 }
 
-impl WgpuCanvasFrame<'_> {
+impl<'a> WgpuCanvasFrame<'a> {
+    /// The wgpu device for this canvas. Rebuild cached resources if it changes.
+    #[inline]
+    pub fn device(&self) -> &'a wgpu::Device {
+        self.device
+    }
+
+    /// Use this queue for uploads and submit any offscreen work before returning from paint.
+    #[inline]
+    pub fn queue(&self) -> &'a wgpu::Queue {
+        self.queue
+    }
+
+    /// Actual target size in physical pixels. Use this for the viewport and aspect ratio.
+    #[inline]
+    pub fn size(&self) -> Size<DevicePixels> {
+        self.size
+    }
+
+    /// Physical pixels per logical pixel.
+    #[inline]
+    pub fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    /// True when the canvas target was just allocated and has no previous contents.
+    #[inline]
+    pub fn new_target(&self) -> bool {
+        self.new_target
+    }
+
     /// Record a pass into the canvas. GPUI ends it when `draw` returns.
-    /// Skip recording to reuse the previous contents when `new_target` is false.
+    /// Skip recording to reuse the previous contents when [`Self::new_target`] is false.
     ///
     /// ```
     /// # use gpui_renderer_wgpu::{WgpuCanvasFrame, wgpu};

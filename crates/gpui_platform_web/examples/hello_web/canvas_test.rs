@@ -26,10 +26,11 @@ impl Render for CanvasProbe {
         let pipeline = self.pipeline.clone();
         let clear = [wgpu::Color::BLUE, wgpu::Color::GREEN][self.clicks.min(1)];
         let canvas = wgpu_canvas("probe", move |frame| {
-            let (w, h, new) = (frame.size.width.0, frame.size.height.0, frame.new_target);
-            let scale = frame.scale_factor;
+            let size = frame.size();
+            let (w, h, new) = (size.width.0, size.height.0, frame.new_target());
+            let scale = frame.scale_factor();
             log::info!("canvas frame {w}x{h} scale={scale} new={new}");
-            let pipeline = pipeline.get_or_init(|| create_pipeline(frame.device));
+            let pipeline = pipeline.get_or_init(|| create_pipeline(frame.device()));
             let desc = WgpuCanvasPassDescriptor {
                 label: Some("canvas_test"),
                 load: wgpu::LoadOp::Clear(clear),

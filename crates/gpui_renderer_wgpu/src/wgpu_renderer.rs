@@ -3261,7 +3261,7 @@ mod tests {
             let element = wgpu_canvas("canvas", move |frame: &mut WgpuCanvasFrame| {
                 calls
                     .borrow_mut()
-                    .push((frame.size, frame.new_target, frame.scale_factor));
+                    .push((frame.size(), frame.new_target(), frame.scale_factor()));
                 let depth = frame.depth_stencil();
                 let desc = WgpuCanvasPassDescriptor {
                     load: wgpu::LoadOp::Clear(color),
@@ -3441,7 +3441,7 @@ mod tests {
             let mut renderer = WgpuHeadlessRenderer::from_context(context, format);
             let paint = |invalid| {
                 wgpu_canvas("canvas", move |frame| {
-                    if frame.new_target {
+                    if frame.new_target() {
                         let desc = WgpuCanvasPassDescriptor {
                             load: wgpu::LoadOp::Clear(GREEN),
                             ..Default::default()
@@ -3499,7 +3499,7 @@ mod tests {
         fn destroying_a_canvas_device_signals_loss() -> anyhow::Result<()> {
             let (context, format) = WgpuContext::create_headless()?;
             let mut renderer = WgpuHeadlessRenderer::from_context(context, format);
-            let destroy = wgpu_canvas("canvas", |frame| frame.device.destroy())
+            let destroy = wgpu_canvas("canvas", |frame| frame.device().destroy())
                 .into_element()
                 .paint_callback();
             let frame = scene([canvas("a", bounds(0., 0., 8.), &destroy).into()]);
@@ -3677,11 +3677,11 @@ mod tests {
                     let mut depth = None;
                     *seen.borrow_mut() = Some(paint_wgpu_canvas(
                         &canvas,
-                        frame.device,
-                        frame.queue,
-                        &mut frame.device.create_command_encoder(&Default::default()),
+                        frame.device(),
+                        frame.queue(),
+                        &mut frame.device().create_command_encoder(&Default::default()),
                         &scratch,
-                        frame.size,
+                        frame.size(),
                         false,
                         &mut depth,
                     ));
