@@ -2975,7 +2975,8 @@ mod frame_tests {
             assert!(window.needs_dispatch(FrameRequestSource::NativeCallback));
             WaylandWindowStatePtr::dispatch_native_frames(std::slice::from_ref(&window), || {
                 flushes.set(flushes.get() + 1)
-            })
+            });
+            assert!(!window.needs_dispatch(FrameRequestSource::NativeCallback));
         };
         let mut events = calloop::EventLoop::<()>::try_new().unwrap();
         let handle = events.handle();
@@ -2991,6 +2992,8 @@ mod frame_tests {
                 window.frame_callback_fired(signal_at);
                 configure(1, 800, 600, &[]);
                 configure(2, 600, 400, &[xdg_toplevel::State::Maximized]);
+                let restore = window.state.borrow().window_bounds.size;
+                assert_eq!(restore, size(px(800.), px(600.)));
                 configure(3, 1000, 704, &[xdg_toplevel::State::Resizing]);
                 assert!(window.state.borrow().pending_viewport_commit);
                 assert!(requests.try_recv().is_err());
@@ -3031,6 +3034,43 @@ mod frame_tests {
         let options = requests.try_recv().unwrap();
         assert!(options.force_render && !options.require_presentation);
         assert_eq!(options.signal_source, FrameRequestSource::LocalSchedule);
+
+        window.frame_loop.set(FrameLoop::RetryScheduled);
+        window.retry_timer_fired(Instant::now());
+        window.state.borrow_mut().presentation = PresentationState::RetryAfterPresent;
+        configure(6, 800, 600, &[xdg_toplevel::State::Fullscreen]);
+        drain(); // Covers the resize without drawing before the retry.
+        assert!(window.needs_dispatch(FrameRequestSource::LocalSchedule));
+        assert!(window.state.borrow().fullscreen);
+    }
+
+    #[gpui::test]
+    fn popup_and_layer_configures_resize_and_closes_close(cx: &gpui::TestAppContext) {
+        let (window, _source, _connection, _peer) = test_window(cx);
+        let (x, y, width, height, serial) = (0, 0, 800, 600, 1);
+        let configure = xdg_popup::Event::Configure {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert!(!window.handle_popup_event(configure));
+        assert!(window.handle_popup_event(xdg_popup::Event::PopupDone));
+        window.handle_xdg_surface_event(xdg_surface::Event::Configure { serial });
+        assert_eq!(window.state.borrow().bounds.size, size(px(800.), px(600.)));
+
+        let surface = Proxy::inert(window.surface().backend().clone());
+        let layer = WaylandLayerSurfaceState::new(surface, Anchor::all(), Size::default());
+        window.state.borrow_mut().surface_state = WaylandSurfaceState::LayerShell(layer);
+        let (width, height) = (1000, 704);
+        let configure = zwlr_layer_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        };
+        assert!(!window.handle_layersurface_event(configure));
+        assert!(window.handle_layersurface_event(zwlr_layer_surface_v1::Event::Closed));
+        assert_eq!(window.state.borrow().bounds.size, size(px(1000.), px(704.)));
     }
 
     const MAX_TEXTURE_SIZE: u32 = 16384;
@@ -3156,9 +3196,9 @@ mod frame_tests {
     }
 
     #[allow(clippy::mutable_key_type)]
-    fn change_scale(window: &WaylandWindowStatePtr, factor: i32) {
+    fn change_scale(window: &WaylandWindowStatePtr, factor: i32, preferred: bool) {
         let surface = window.surface();
-        if surface.version() >= wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
+        if preferred {
             window.handle_surface_event(
                 wl_surface::Event::PreferredBufferScale { factor },
                 Default::default(),
@@ -3174,6 +3214,19 @@ mod frame_tests {
             };
             let outputs = [(output.id(), data)].into_iter().collect();
             window.handle_surface_event(wl_surface::Event::Enter { output }, outputs);
+        }
+    }
+
+    #[gpui::test]
+    fn a_preferred_scale_overrides_the_scale_of_outputs(cx: &gpui::TestAppContext) {
+        for (version, entered, left) in [(5, 3., 1.), (6, 2., 2.)] {
+            let (window, _connection, _peer) = window_on_wire(cx, version, false, Rc::default());
+            change_scale(&window, 2, version == 6);
+            change_scale(&window, 3, false);
+            assert_eq!(window.state.borrow().scale, entered);
+            let output = Proxy::inert(window.surface().backend().clone());
+            window.handle_surface_event(wl_surface::Event::Leave { output }, Default::default());
+            assert_eq!(window.state.borrow().scale, left);
         }
     }
 
@@ -3202,7 +3255,7 @@ mod frame_tests {
                             || {},
                         );
                     };
-                    change_scale(&window, old);
+                    change_scale(&window, old, version == 6);
                     frame(true);
 
                     if old == new && !resized {
@@ -3212,8 +3265,8 @@ mod frame_tests {
                     if resized {
                         configure(&window, width, 401);
                     }
-                    change_scale(&window, new);
-                    // Commits that attach nothing: an input region change and failed presents.
+                    change_scale(&window, new, version == 6);
+                    // These input-region commits and failed presents attach no new buffer.
                     window.surface().commit();
                     frame(false);
                     window.surface().commit();
@@ -3246,7 +3299,7 @@ mod frame_tests {
                 state.globals.fractional_scale_manager = Some(Proxy::inert(backend));
             }
             for (scale, presents) in [(150, true), (180, false), (240, true), (300, true)] {
-                change_scale(&window, 2);
+                change_scale(&window, 2, version == 6);
                 window.handle_fractional_scale_event(
                     wp_fractional_scale_v1::Event::PreferredScale { scale },
                 );
@@ -3272,7 +3325,7 @@ mod frame_tests {
         let present = |(viewporter, scale, width, height)| {
             let (window, connection, mut peer) =
                 window_on_wire(cx, 6, viewporter, Rc::new(Cell::new(true)));
-            change_scale(&window, scale);
+            change_scale(&window, scale, true);
             window.resize(size(px(width), px(height)));
             window.frame_callback_fired(None);
             WaylandWindowStatePtr::dispatch_native_frames(std::slice::from_ref(&window), || {});
