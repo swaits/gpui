@@ -324,7 +324,7 @@ impl Scene {
                 self.surfaces.push(surface);
             }
             Primitive::GpuCanvas(canvas) => {
-                let mut canvas = canvas.clone();
+                let mut canvas = GpuCanvas::clone(canvas);
                 canvas.order = order;
                 self.gpu_canvases.push(canvas);
             }
@@ -515,7 +515,10 @@ fn sort_in_place<T: Copy>(
     keys: &mut Vec<(u64, u32)>,
     key: impl Fn(&T) -> (u32, u32),
 ) {
-    if primitives.is_sorted_by_key(&key) {
+    if primitives
+        .windows(2)
+        .all(|pair| key(&pair[0]) <= key(&pair[1]))
+    {
         return;
     }
     keys.clear();
@@ -632,7 +635,9 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
-    GpuCanvas(GpuCanvas),
+    /// Shared so that dropping a primitive stays small enough to inline: the canvas owns two
+    /// references, and every primitive in the scene would pay for checking them.
+    GpuCanvas(Rc<GpuCanvas>),
     NativeView(PaintNativeView),
 }
 
@@ -735,7 +740,7 @@ impl<'a> Iterator for BatchIterator<'a> {
     type Item = PrimitiveBatch;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut orders_and_kinds = [
+        let orders_and_kinds = [
             (
                 self.shadows_iter.peek().map(|s| s.order),
                 PrimitiveKind::Shadow,
@@ -776,15 +781,23 @@ impl<'a> Iterator for BatchIterator<'a> {
                 PrimitiveKind::NativeView,
             ),
         ];
-        orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
-
-        let first = orders_and_kinds[0];
-        let second = orders_and_kinds[1];
-        let (batch_kind, max_order_and_kind) = if first.0.is_some() {
-            (first.1, (second.0.unwrap_or(u32::MAX), second.1))
-        } else {
+        // The next batch starts at the lowest key and ends before the second lowest.
+        let mut first = (u32::MAX, PrimitiveKind::NativeView);
+        let mut max_order_and_kind = first;
+        for (order, kind) in orders_and_kinds {
+            let Some(order) = order else { continue };
+            let key = (order, kind);
+            if key < first {
+                max_order_and_kind = first;
+                first = key;
+            } else if key < max_order_and_kind {
+                max_order_and_kind = key;
+            }
+        }
+        let (order, batch_kind) = first;
+        if order == u32::MAX {
             return None;
-        };
+        }
 
         match batch_kind {
             PrimitiveKind::Shadow => {
@@ -1269,7 +1282,7 @@ impl Debug for GpuCanvas {
 
 impl From<GpuCanvas> for Primitive {
     fn from(canvas: GpuCanvas) -> Self {
-        Primitive::GpuCanvas(canvas)
+        Primitive::GpuCanvas(Rc::new(canvas))
     }
 }
 
@@ -1503,11 +1516,12 @@ mod tests {
                     content_mask,
                     ..quad(x)
                 }),
-                1 => Primitive::GpuCanvas(GpuCanvas {
+                1 => GpuCanvas {
                     bounds,
                     content_mask,
                     ..gpu_canvas(x, &id.to_string())
-                }),
+                }
+                .into(),
                 2 => Primitive::NativeView(PaintNativeView {
                     order: 0,
                     id: NativeViewId::for_test(id as u64),
