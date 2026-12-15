@@ -17,6 +17,7 @@
 //!   resource must be in when another API uses it.
 
 use std::{
+    cell::OnceCell,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::pin,
@@ -218,6 +219,9 @@ impl WgpuInterop {
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut encoder = self.device.create_command_encoder(&Default::default());
             let mut targets = std::mem::take(&mut self.targets);
+            // CanvasTargets isolates allocation failures per slot, but raw DXGI device
+            // loss invalidates the whole batch even if wgpu still considers it valid.
+            let device_loss = OnceCell::new();
             targets.paint(
                 canvases,
                 &self.device,
@@ -225,11 +229,20 @@ impl WgpuInterop {
                 &mut encoder,
                 limit,
                 |size, encoder| {
-                    let (view, srv) = self.create_target(size)?;
+                    let (view, srv) = match self.create_target(size) {
+                        Err(error) if native_device_lost(&error) => {
+                            let _ = device_loss.set(error);
+                            return Err(anyhow!("canvas device lost"));
+                        }
+                        result => result?,
+                    };
                     clear_canvas(encoder, &view);
                     Ok((view, srv))
                 },
             );
+            if let Some(error) = device_loss.into_inner() {
+                return Err(error);
+            }
             targets.transition_to_present(&mut encoder);
             self.submit(encoder, scope)?;
             self.written_value += 1;
@@ -400,7 +413,7 @@ fn adapter_luid(adapter: &wgpu::Adapter) -> Option<LUID> {
         .map(|desc| desc.AdapterLuid)
 }
 
-// Raw fence calls bypass wgpu. Wait can fail before submit updates device validity.
+// Raw fence and resource calls can fail before wgpu updates device validity.
 fn native_device_lost(error: &anyhow::Error) -> bool {
     let code = error.downcast_ref::<WinError>().map(WinError::code);
     code == Some(DXGI_ERROR_DEVICE_REMOVED) || code == Some(DXGI_ERROR_DEVICE_RESET)
