@@ -22,9 +22,10 @@ pixels.
 
 ## Draw one frame {#draw-one-frame}
 
-Call `frame.render_pass` once for each pass. GPUI ends the pass when the
-closure returns and submits the commands after paint. The triangle example
-clears the canvas to black before drawing.
+Call `frame.render_pass` once for each pass. GPUI owns the output texture
+and command encoder. The closure can issue drawing commands through
+`wgpu::util::RenderEncoder`. GPUI ends the pass when the closure returns.
+The triangle example clears the canvas to black before drawing.
 
 ```rust
 use gpui_platform::{WgpuCanvasFrame, WgpuCanvasPassDescriptor, wgpu};
@@ -63,10 +64,19 @@ discards the samples. In this mode `load` applies to the multisampled view.
 ## Keep state across frames {#keep-state-across-frames}
 
 Keep shaders, pipelines and static geometry on the view. Build them on first
-paint with `frame.device` and rebuild them if the device changes. Use
-`frame.queue` for uploads. For offscreen work, create your own command encoder
-with `frame.device` and submit to `frame.queue` before returning from paint.
-GPUI submits the canvas passes afterward.
+paint with `frame.device` and rebuild them if the device changes. GPUI
+shares this device with other drawing code. Leave its error handlers in
+place and close any error scopes you open before returning from paint.
+
+GPUI submits a window's canvas passes together. Queue writes run before the
+passes in that submission. If two canvases write different uniforms to the
+same buffer range, both can see the last write. Give each canvas a separate
+buffer or use distinct offsets.
+
+For a library that needs a writable texture or a concrete `wgpu::RenderPass`,
+render to your own texture on `frame.device`. Submit that work to
+`frame.queue` before returning from paint and sample the texture in the
+canvas pass. This keeps the image on the GPU but adds a pass.
 
 When `frame.new_target` is true, recreate any resources that depend on the
 target size. Use the actual `frame.size` for aspect ratio and viewport

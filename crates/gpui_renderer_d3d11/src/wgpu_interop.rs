@@ -3,7 +3,7 @@
 //! The window keeps drawing with D3D11. Before a frame's D3D11 draws, each `wgpu_canvas` in the
 //! scene records its wgpu (DX12) commands once into a texture both APIs share. The polychrome
 //! sprite pipeline then samples it in scene order, so it is clipped, layered and faded like an
-//! image (straight alpha). Nothing is copied and the CPU never waits:
+//! image (straight alpha). The handoff uses GPU waits and requires no texture copy.
 //!
 //! - The wgpu device is created lazily, on the DXGI adapter whose LUID is the D3D11 device's
 //!   for hardware. Separate DXGI factories may assign WARP different LUIDs.
