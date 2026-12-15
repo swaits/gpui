@@ -120,6 +120,8 @@ pub(super) struct WaylandWindowState {
     renderer: Option<WgpuRenderer>,
     bounds: Bounds<Pixels>,
     scale: f32,
+    /// The `wl_surface` buffer scale of the last presented buffer.
+    buffer_scale: i32,
     input_handler: Option<PlatformInputHandler>,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
@@ -664,6 +666,7 @@ impl WaylandWindowState {
             renderer: Some(renderer),
             bounds,
             scale: 1.0,
+            buffer_scale: 1,
             input_handler: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
@@ -729,6 +732,31 @@ impl WaylandWindowState {
         scale
     }
 
+    /// `draw` returns whether it attached a buffer. The buffer scale may change only with one:
+    /// compositors disconnect a client that commits a buffer that isn't a multiple of it.
+    fn present(&mut self, draw: impl FnOnce(&mut Self) -> bool) -> bool {
+        let buffer_scale = match self.globals.fractional_scale_manager {
+            Some(_) => 1, // The viewport does the scaling.
+            None => self.scale as i32,
+        };
+        let scale_changed = buffer_scale != self.buffer_scale;
+        if scale_changed {
+            self.surface.set_buffer_scale(buffer_scale);
+        }
+        let presented = draw(self);
+        if presented {
+            self.buffer_scale = buffer_scale;
+            self.pending_viewport_commit = false;
+            self.presentation = PresentationState::Presented(self.bounds.size, self.scale);
+        } else {
+            if scale_changed {
+                self.surface.set_buffer_scale(self.buffer_scale);
+            }
+            self.presentation = self.presentation.failed();
+        }
+        presented
+    }
+
     pub(super) fn inset(&self) -> Pixels {
         match self.decorations {
             WindowDecorations::Server => px(0.0),
@@ -737,20 +765,20 @@ impl WaylandWindowState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum PresentationState {
     Unpresented,
-    Presented(Size<Pixels>),
+    Presented(Size<Pixels>, f32),
     RetryBeforeFirstPresent,
     RetryAfterPresent,
 }
 
 impl PresentationState {
-    fn requires_presentation(self, size: Size<Pixels>) -> bool {
+    fn requires_presentation(self, size: Size<Pixels>, scale: f32) -> bool {
         match self {
             Self::Unpresented => false,
-            // A resize must cover the window even when inactive frames are capped.
-            Self::Presented(previous) => previous != size,
+            // Show a new size or scale promptly even when inactive frames are capped.
+            Self::Presented(old_size, old_scale) => old_size != size || old_scale != scale,
             Self::RetryBeforeFirstPresent | Self::RetryAfterPresent => true,
         }
     }
@@ -758,7 +786,7 @@ impl PresentationState {
     fn failed(self) -> Self {
         match self {
             Self::Unpresented | Self::RetryBeforeFirstPresent => Self::RetryBeforeFirstPresent,
-            Self::Presented(_) | Self::RetryAfterPresent => Self::RetryAfterPresent,
+            Self::Presented(..) | Self::RetryAfterPresent => Self::RetryAfterPresent,
         }
     }
 }
@@ -970,7 +998,9 @@ impl WaylandWindowStatePtr {
         // GPUI may throttle this tick without calling draw, so leave the request
         // latched until a draw actually reaches the renderer.
         let force_render = state.redraw_requested;
-        let require_presentation = state.presentation.requires_presentation(state.bounds.size);
+        let require_presentation = state
+            .presentation
+            .requires_presentation(state.bounds.size, state.scale);
         drop(state);
 
         let mut callbacks = self.callbacks.borrow_mut();
@@ -998,7 +1028,10 @@ impl WaylandWindowStatePtr {
             return;
         }
 
-        if state.presentation.requires_presentation(state.bounds.size) {
+        if state
+            .presentation
+            .requires_presentation(state.bounds.size, state.scale)
+        {
             // Before the first present, or when throttling skipped draw, a
             // callback may never arrive. Otherwise let the compositor pace
             // retries so an occluded window does not keep polling.
@@ -1234,7 +1267,7 @@ impl WaylandWindowStatePtr {
                 && state.viewport.is_some()
                 && matches!(
                     state.presentation,
-                    PresentationState::Presented(_) | PresentationState::RetryAfterPresent
+                    PresentationState::Presented(..) | PresentationState::RetryAfterPresent
                 )
             {
                 state.pending_viewport_commit = true;
@@ -1444,7 +1477,6 @@ impl WaylandWindowStatePtr {
 
                 // We use `PreferredBufferScale` instead to set the scale if it's available
                 if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
                     drop(state);
                     self.rescale(scale as f32);
                 } else {
@@ -1466,7 +1498,6 @@ impl WaylandWindowStatePtr {
 
                 // We use `PreferredBufferScale` instead to set the scale if it's available
                 if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
                     drop(state);
                     self.rescale(scale as f32);
                 } else {
@@ -1480,7 +1511,6 @@ impl WaylandWindowStatePtr {
             wl_surface::Event::PreferredBufferScale { factor } => {
                 // We use `WpFractionalScale` instead to set the scale if it's available
                 if state.globals.fractional_scale_manager.is_none() {
-                    state.surface.set_buffer_scale(factor);
                     drop(state);
                     self.rescale(factor as f32);
                     self.request_redraw();
@@ -2112,20 +2142,20 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        // A burst of configures needs one swapchain, sized for the frame we present.
-        renderer.update_drawable_size(state.bounds.to_device_pixels(state.scale).size);
-        if renderer.draw(scene) {
-            state.pending_viewport_commit = false;
-            state.presentation = PresentationState::Presented(state.bounds.size);
-            self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+        let presented = state.present(|state| {
+            state.renderer.as_mut().is_some_and(|renderer| {
+                // A burst of configures needs one swapchain, sized for the frame we present.
+                renderer.update_drawable_size(state.bounds.to_device_pixels(state.scale).size);
+                let presented = renderer.draw(scene);
+                state.redraw_requested |= renderer.needs_redraw();
+                presented
+            })
+        });
+        self.0.frame_loop.set(if presented {
+            FrameLoop::AwaitingCallback
         } else {
-            state.presentation = state.presentation.failed();
-            self.0.frame_loop.set(FrameLoop::PresentationFailed);
-        }
-
-        if renderer.needs_redraw() {
-            state.redraw_requested = true;
-        }
+            FrameLoop::PresentationFailed
+        });
     }
 
     fn schedule_frame(&self) {
@@ -2713,7 +2743,7 @@ mod presentation_state_tests {
             PresentationState::RetryBeforeFirstPresent
         );
         assert_eq!(
-            PresentationState::Presented(Default::default()).failed(),
+            PresentationState::Presented(Default::default(), 1.).failed(),
             PresentationState::RetryAfterPresent
         );
         assert_eq!(
@@ -2725,14 +2755,15 @@ mod presentation_state_tests {
     #[test]
     fn retries_and_changed_sizes_require_presentation() {
         let size = gpui::size(gpui::px(600.), gpui::px(400.));
-        assert!(!PresentationState::Unpresented.requires_presentation(size));
-        assert!(!PresentationState::Presented(size).requires_presentation(size));
+        assert!(!PresentationState::Unpresented.requires_presentation(size, 1.));
+        assert!(!PresentationState::Presented(size, 1.).requires_presentation(size, 1.));
         assert!(
-            PresentationState::Presented(size)
-                .requires_presentation(gpui::size(gpui::px(1000.), gpui::px(704.)))
+            PresentationState::Presented(size, 1.)
+                .requires_presentation(gpui::size(gpui::px(1000.), gpui::px(704.)), 1.)
         );
-        assert!(PresentationState::RetryBeforeFirstPresent.requires_presentation(size));
-        assert!(PresentationState::RetryAfterPresent.requires_presentation(size));
+        assert!(PresentationState::Presented(size, 1.).requires_presentation(size, 2.));
+        assert!(PresentationState::RetryBeforeFirstPresent.requires_presentation(size, 1.));
+        assert!(PresentationState::RetryAfterPresent.requires_presentation(size, 1.));
     }
 }
 
@@ -2804,13 +2835,20 @@ mod rounded_rect_tests {
 #[cfg(test)]
 mod frame_tests {
     use super::*;
-    use std::{os::unix::net::UnixStream, time::Duration};
+    use std::{io::Read, os::unix::net::UnixStream, time::Duration};
+    use wayland_client::protocol::{wl_compositor, wl_registry};
 
-    #[gpui::test]
-    fn frame_callback_before_resize_draws_only_the_latest_size(cx: &gpui::TestAppContext) {
-        // Use real event handlers and the frame ping, with inert protocol objects
-        // and a request_frame recorder in place of the GPU.
-        let (socket, _peer) = UnixStream::pair().unwrap();
+    // Use real event handlers and the frame ping, with inert protocol objects
+    // in place of the compositor's.
+    fn test_window(
+        cx: &gpui::TestAppContext,
+    ) -> (
+        WaylandWindowStatePtr,
+        calloop::ping::PingSource,
+        wayland_client::Connection,
+        UnixStream,
+    ) {
+        let (socket, peer) = UnixStream::pair().unwrap();
         let connection = wayland_client::Connection::from_socket(socket).unwrap();
         let backend = connection.backend().downgrade();
         let (frame_ping, source) = calloop::ping::make_ping().unwrap();
@@ -2841,6 +2879,7 @@ mod frame_tests {
             renderer: None,
             bounds,
             scale: 1.25,
+            buffer_scale: 1,
             input_handler: None,
             decorations: WindowDecorations::Server,
             background_appearance: WindowBackgroundAppearance::Opaque,
@@ -2854,7 +2893,7 @@ mod frame_tests {
             active: false,
             hovered: false,
             redraw_requested: true,
-            presentation: PresentationState::Presented(bounds.size),
+            presentation: PresentationState::Presented(bounds.size, 1.25),
             pending_viewport_commit: false,
             pending_frame_callback: Some(Proxy::inert(backend)),
             in_progress_configure: None,
@@ -2865,12 +2904,18 @@ mod frame_tests {
             accesskit_adapter: None,
         }));
         let window = WaylandWindowStatePtr {
-            state: state.clone(),
+            state,
             callbacks: Default::default(),
             frame_loop: Rc::new(Cell::new(FrameLoop::AwaitingCallback)),
             frame_ping,
         };
+        (window, source, connection, peer)
+    }
 
+    #[gpui::test]
+    fn frame_callback_before_resize_draws_only_the_latest_size(cx: &gpui::TestAppContext) {
+        let (window, source, _connection, _peer) = test_window(cx);
+        let state = window.state.clone();
         let flushes = Rc::new(Cell::new(0));
         // A second request in the same turn fails immediately.
         let (tx, requests) = std::sync::mpsc::sync_channel(1);
@@ -2889,7 +2934,8 @@ mod frame_tests {
                     state.presentation = state.presentation.failed();
                     frame_loop.set(FrameLoop::PresentationFailed);
                 } else if options.require_presentation || options.force_render {
-                    state.presentation = PresentationState::Presented(state.bounds.size);
+                    state.presentation =
+                        PresentationState::Presented(state.bounds.size, state.scale);
                     frame_loop.set(FrameLoop::AwaitingCallback);
                 }
             }
@@ -2969,5 +3015,220 @@ mod frame_tests {
         let options = requests.try_recv().unwrap();
         assert!(options.force_render && !options.require_presentation);
         assert_eq!(options.signal_source, FrameRequestSource::LocalSchedule);
+    }
+
+    struct Registry;
+    impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for Registry {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    /// A window whose surface requests reach the returned socket. `present`
+    /// decides whether each frame attaches a buffer or fails.
+    fn window_on_wire(
+        cx: &gpui::TestAppContext,
+        surface_version: u32,
+        present: Rc<Cell<bool>>,
+    ) -> (
+        WaylandWindowStatePtr,
+        wayland_client::Connection,
+        UnixStream,
+    ) {
+        let (window, _source, connection, peer) = test_window(cx);
+        let registry = connection
+            .display()
+            .get_registry(&connection.new_event_queue::<Registry>().handle(), ());
+        {
+            let mut state = window.state.borrow_mut();
+            let qh = state.globals.qh.clone();
+            let compositor: wl_compositor::WlCompositor =
+                registry.bind(1, surface_version, &qh, ());
+            state.surface = compositor.create_surface(&qh, ());
+            state.globals.compositor = compositor;
+            state.presentation = PresentationState::Unpresented;
+            state.scale = 1.;
+            state.bounds.size = size(px(601.), px(401.));
+        }
+        window.callbacks.borrow_mut().request_frame = Some(Box::new({
+            let state = window.state.clone();
+            let frame_loop = window.frame_loop.clone();
+            move |options| {
+                let mut state = state.borrow_mut();
+                let unpresented = state.presentation == PresentationState::Unpresented;
+                // An unfocused window may otherwise throttle the frame.
+                assert!(unpresented || options.require_presentation);
+                state.redraw_requested = false;
+                let presented = state.present(|state| {
+                    if present.get() {
+                        // A null buffer whose offset carries its size to the test.
+                        let buffer = state.bounds.to_device_pixels(state.scale).size;
+                        state.surface.attach(None, buffer.width.0, buffer.height.0);
+                        state.surface.commit();
+                    }
+                    present.get()
+                });
+                frame_loop.set(if presented {
+                    FrameLoop::AwaitingCallback
+                } else {
+                    FrameLoop::PresentationFailed
+                });
+            }
+        }));
+        (window, connection, peer)
+    }
+
+    /// Returns the buffer size and buffer scale in effect at each surface commit.
+    fn commits(
+        window: &WaylandWindowStatePtr,
+        connection: &wayland_client::Connection,
+        peer: &mut UnixStream,
+    ) -> Vec<(i32, i32, i32)> {
+        connection.flush().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        assert_eq!(
+            peer.read_to_end(&mut bytes).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_ne_bytes(word.try_into().unwrap()))
+            .collect();
+        let surface = window.state.borrow().surface.id().protocol_id();
+        let (mut width, mut height, mut scale) = (0, 0, 1);
+        let mut commits = Vec::new();
+        let mut words = words.as_slice();
+        while let [object, header, ..] = *words {
+            let (message, rest) = words.split_at((header >> 16) as usize / 4);
+            match (object == surface, header & 0xffff) {
+                (true, 1) => (width, height) = (message[3] as i32, message[4] as i32),
+                (true, 6) if width != 0 => commits.push((width, height, scale)),
+                (true, 8) => scale = message[2] as i32,
+                _ => {}
+            }
+            words = rest;
+        }
+        commits
+    }
+
+    #[allow(clippy::mutable_key_type)]
+    fn change_scale(window: &WaylandWindowStatePtr, factor: i32) {
+        let surface = window.surface();
+        if surface.version() >= wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
+            window.handle_surface_event(
+                wl_surface::Event::PreferredBufferScale { factor },
+                Default::default(),
+            );
+        } else {
+            let output: wl_output::WlOutput = Proxy::inert(surface.backend().clone());
+            let data = Output {
+                name: None,
+                scale: factor,
+                bounds: Default::default(),
+                subpixel: None,
+                refresh_interval: None,
+            };
+            let outputs = [(output.id(), data)].into_iter().collect();
+            window.handle_surface_event(wl_surface::Event::Enter { output }, outputs);
+        }
+    }
+
+    fn configure(window: &WaylandWindowStatePtr, width: i32, height: i32) {
+        window.handle_toplevel_event(xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states: vec![],
+        });
+        window.handle_xdg_surface_event(xdg_surface::Event::Configure { serial: 1 });
+    }
+
+    #[gpui::test]
+    fn buffer_scale_changes_only_with_a_matching_buffer(cx: &gpui::TestAppContext) {
+        for version in [5, 6] {
+            for (old, new) in (1..=4).flat_map(|old| (1..=4).map(move |new| (old, new))) {
+                for resized in [false, true] {
+                    let present = Rc::new(Cell::new(true));
+                    let (window, connection, mut peer) =
+                        window_on_wire(cx, version, present.clone());
+                    let frame = |presents| {
+                        present.set(presents);
+                        window.frame_callback_fired(None);
+                        WaylandWindowStatePtr::dispatch_native_frames(
+                            std::slice::from_ref(&window),
+                            || {},
+                        );
+                    };
+                    change_scale(&window, old);
+                    frame(true);
+
+                    if old == new && !resized {
+                        continue;
+                    }
+                    let width = if resized { 701 } else { 601 };
+                    if resized {
+                        configure(&window, width, 401);
+                    }
+                    change_scale(&window, new);
+                    // Commits that attach nothing: an input region change,
+                    // the cover commit, and failed presents.
+                    window.surface().commit();
+                    frame(false);
+                    window.surface().commit();
+                    frame(false);
+                    frame(true);
+                    window.surface().commit();
+
+                    let commits = commits(&window, &connection, &mut peer);
+                    let before = (601 * old, 401 * old, old);
+                    let after = (width * new, 401 * new, new);
+                    let unattached = if resized { 5 } else { 4 };
+                    let mut expected = vec![before; 1 + unattached];
+                    expected.extend([after; 2]);
+                    assert_eq!(
+                        commits, expected,
+                        "v{version} {old} -> {new}, resized: {resized}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn fractional_scaling_keeps_the_buffer_scale_at_one(cx: &gpui::TestAppContext) {
+        for version in [5, 6] {
+            let present = Rc::new(Cell::new(true));
+            let (window, connection, mut peer) = window_on_wire(cx, version, present.clone());
+            {
+                let mut state = window.state.borrow_mut();
+                let backend = state.surface.backend().clone();
+                state.globals.fractional_scale_manager = Some(Proxy::inert(backend));
+            }
+            for (scale, presents) in [(150, true), (180, false), (240, true), (300, true)] {
+                change_scale(&window, 2);
+                window.handle_fractional_scale_event(
+                    wp_fractional_scale_v1::Event::PreferredScale { scale },
+                );
+                present.set(presents);
+                window.frame_callback_fired(None);
+                WaylandWindowStatePtr::dispatch_native_frames(std::slice::from_ref(&window), || {});
+            }
+            assert_eq!(
+                commits(&window, &connection, &mut peer),
+                [
+                    (751, 501, 1),
+                    (751, 501, 1),
+                    (1202, 802, 1),
+                    (1503, 1003, 1)
+                ],
+                "v{version}"
+            );
+        }
     }
 }

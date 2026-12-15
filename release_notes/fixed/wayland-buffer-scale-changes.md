@@ -1,0 +1,1 @@
+gpui_platform_linux: On Wayland compositors without fractional scaling, moving a window to an output with a different scale no longer risks an `invalid_size` disconnect when the window commits before drawing at the new scale. Unfocused windows redraw at a new scale without waiting for the inactive frame rate limit.
