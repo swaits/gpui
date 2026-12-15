@@ -315,7 +315,7 @@ mod view {
 #[cfg(feature = "test-support")]
 #[test]
 fn phone_frame_contains_the_lit_teapot_below_the_toolbar() -> anyhow::Result<()> {
-    use gpui::{AppContext as _, HeadlessAppContext, px, size};
+    use gpui::{AppContext as _, DevicePixels, HeadlessAppContext, px, size};
     use std::sync::Arc;
 
     let mut cx = HeadlessAppContext::with_platform(
@@ -334,11 +334,11 @@ fn phone_frame_contains_the_lit_teapot_below_the_toolbar() -> anyhow::Result<()>
     cx.simulate_window_scale_factor_change(window.into(), 1.);
     cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
     let image = cx.capture_screenshot(window.into())?;
-    assert_eq!(image.dimensions(), (360, 640));
+    assert_eq!(image.size(), size(DevicePixels(360), DevicePixels(640)));
     let mut glaze = 0;
     let mut highlights = 0;
-    for (x, y, pixel) in image.enumerate_pixels().filter(|(_, y, _)| *y >= 48) {
-        let [r, g, _, a] = pixel.0;
+    for (index, &[_, g, r, a]) in image.pixels().iter().enumerate().skip(48 * 360) {
+        let (x, y) = (index % 360, index / 360);
         assert_eq!(a, 255);
         if g > 24 && g.saturating_sub(r) > 10 {
             glaze += 1;

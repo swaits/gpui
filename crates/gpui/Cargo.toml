@@ -13,7 +13,7 @@ categories = ["gui"]
 # The examples load this at runtime; it is most of the packaged size.
 exclude = ["examples/image/black-cat-typing.gif"]
 # Links no native library. `links` lets `build.rs` pass this crate's source
-# directory to `gpui_platform_apple`'s build script as `DEP_GPUI_ROOT`.
+# directory to `gpui_renderer_metal`'s build script as `DEP_GPUI_ROOT`.
 links = "gpui"
 
 
@@ -21,7 +21,13 @@ links = "gpui"
 workspace = true
 
 [features]
-default = ["font-kit", "wayland", "x11"]
+default = ["font-kit", "wayland", "x11", "image"]
+image = [
+    "dep:image", "image/bmp", "image/dds", "image/exr", "image/ff",
+    "image/gif", "image/hdr", "image/ico", "image/jpeg", "image/png",
+    "image/pnm", "image/qoi", "image/rayon", "image/tga", "image/tiff",
+    "image/webp", "resvg/raster-images",
+]
 test-support = [
     "headless-renderer",
     "bench_metrics?/test-support",
@@ -76,9 +82,8 @@ futures-concurrency = { workspace = true, optional = true }
 gpui_macros.workspace = true
 gpui_shared_string.workspace = true
 http_client.workspace = true
-icu_properties.workspace = true
 icu_segmenter.workspace = true
-image.workspace = true
+image = { workspace = true, optional = true }
 inventory.workspace = true
 itertools.workspace = true
 jiff.workspace = true

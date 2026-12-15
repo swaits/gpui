@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 const origin = new URL(process.argv[2] ?? "http://127.0.0.1:8080").origin;
 const chrome = process.env.CHROME ??
     (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "chromium");
-const output = path.join(path.dirname(fileURLToPath(import.meta.url)), "target", "canvas-test", String(Date.now()));
+const output = process.env.GPUI_BROWSER_OUTPUT ??
+    path.join(path.dirname(fileURLToPath(import.meta.url)), "target", "canvas-test", String(Date.now()));
 fs.mkdirSync(output, { recursive: true });
 const log = fs.openSync(path.join(output, "chrome.log"), "w");
 // Use the same Vulkan driver for Dawn and ANGLE so Chrome can composite WebGPU swap chains.

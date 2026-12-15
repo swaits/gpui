@@ -75,7 +75,9 @@ After each run on main, the Visual workflow publishes a site to GitHub Pages, at
   differences, both, swipe or blink. Click an image to inspect a pair, step through the
   filtered results with the arrows and press Escape to return to the same scroll position.
 
-The browser filters and sorts each image by its worst selected pair. Only identical means
+Use **Highest % changed** to see the largest differences first, relative to image size.
+You can also rank by changed pixel count or maximum channel difference. Click the score
+beside an image to inspect the difference for its worst selected pair. Only identical means
 all selected pairs match at the chosen tolerance. Missing images and size mismatches count
 as differences. The URL includes the query and focused image. The site build writes a
 histogram of maximum channel differences per pair to `data/comparisons.json`, so changing
@@ -116,9 +118,9 @@ text falls back through the Noto fonts to `GpuiVisualTofu`, which draws every ch
 as a crossed box. A character no bundled font covers therefore shows as that box instead of in
 whatever font the machine has. `fonts/make_tofu_font.py` generates the tofu font.
 
-SVG text uses a separate font database, populated only with the embedded fonts in `FONTS`
-in `src/render.rs`. Order matters: the `sprites` scene relies on Lilex being the first
-font after IBM Plex Sans that covers `│` (U+2502). Its two `Å│Å` samples should be identical.
+SVG text uses the same registered fonts as native text. The `sprites` scene lists Lilex
+after IBM Plex Sans in `font-family` so `│` (U+2502) falls back to Lilex rather than a
+system font. Its two `Å│Å` samples should be identical.
 
 The CJK font is 16 MB, so it isn't in the repository. Download it once before rendering or
 running the tests:

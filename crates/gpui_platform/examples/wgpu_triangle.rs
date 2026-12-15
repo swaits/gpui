@@ -97,6 +97,12 @@ fn main() {
 }
 
 #[cfg(all(test, feature = "test-support"))]
+fn pixel(image: &gpui::BgraImage, x: u32, y: u32) -> [u8; 4] {
+    let [b, g, r, a] = image.pixels()[y as usize * image.size().width.0 as usize + x as usize];
+    [r, g, b, a]
+}
+
+#[cfg(all(test, feature = "test-support"))]
 #[test]
 fn triangle_on_black() -> anyhow::Result<()> {
     use gpui::{HeadlessAppContext, px, size};
@@ -112,7 +118,7 @@ fn triangle_on_black() -> anyhow::Result<()> {
     cx.simulate_window_scale_factor_change(window.into(), 1.);
     cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
     let image = cx.capture_screenshot(window.into())?;
-    assert_eq!(image.get_pixel(80, 50).0, [18, 199, 222, 255]);
-    assert_eq!(image.get_pixel(3, 3).0, [0, 0, 0, 255]);
+    assert_eq!(pixel(&image, 80, 50), [18, 199, 222, 255]);
+    assert_eq!(pixel(&image, 3, 3), [0, 0, 0, 255]);
     Ok(())
 }

@@ -11,12 +11,13 @@ pub use font_features::*;
 pub use line::*;
 pub use line_layout::*;
 pub use line_wrapper::*;
+use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Bounds, DevicePixels, Hsla, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
-    StrikethroughStyle, TextRenderingMode, UnderlineStyle, px,
+    TextRenderingMode, px,
 };
 use anyhow::Context as _;
 use core::fmt;
@@ -362,6 +363,49 @@ impl TextSystem {
         names
     }
 
+    pub(crate) fn platform(&self) -> &dyn PlatformTextSystem {
+        self.platform_text_system.as_ref()
+    }
+
+    /// Try the requested families in order before using the system fallback stack.
+    pub(crate) fn resolve_font_stack(
+        &self,
+        mut font: Font,
+        mut families: impl Iterator<Item = SharedString>,
+    ) -> Option<FontId> {
+        let mut ids = self.font_ids_by_font.upgradable_read();
+        let default_family = font.family.clone();
+        while let Some(family) = families.next() {
+            font.family = family;
+            let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) else {
+                continue;
+            };
+            let fallbacks = families
+                .map(|family| family.to_string())
+                .collect::<Vec<_>>();
+            if !fallbacks.is_empty() {
+                font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+                if let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) {
+                    return Some(id);
+                }
+            }
+            return Some(id);
+        }
+        std::iter::once(default_family)
+            .chain(
+                self.fallback_font_stack
+                    .iter()
+                    .map(|fallback| fallback.family.clone()),
+            )
+            .find_map(|family| {
+                font.family = family;
+                match self.lookup_font(&mut ids, &font) {
+                    CachedFont::Direct(id) => Some(id),
+                    CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
+                }
+            })
+    }
+
     /// Add a font's data to the text system.
     ///
     /// Cached font resolution and line layouts are invalidated after installation.
@@ -640,6 +684,24 @@ impl TextSystem {
             .recommended_rendering_mode(font_id, font_size)
     }
 
+    fn lookup_font(
+        &self,
+        ids: &mut RwLockUpgradableReadGuard<'_, FxHashMap<Font, CachedFont>>,
+        font: &Font,
+    ) -> CachedFont {
+        if let Some(cached) = ids.get(font) {
+            return cached.clone();
+        }
+        let cached = match self.platform_text_system.font_id(font) {
+            Ok(id) => CachedFont::Direct(id),
+            Err(error) => CachedFont::Missing(Arc::new(error)),
+        };
+        ids.with_upgraded(|ids| {
+            ids.insert(font.clone(), cached.clone());
+        });
+        cached
+    }
+
     fn resolve_font_uncached(&self, font: &Font) -> FontId {
         let mut font_error = None;
         let font_id = {
@@ -650,20 +712,8 @@ impl TextSystem {
                 return *font_id;
             }
 
-            let mut lookup_font = |candidate: &Font| {
-                let cached = if let Some(cached) = font_ids.get(candidate) {
-                    cached.clone()
-                } else {
-                    let cached = match self.platform_text_system.font_id(candidate) {
-                        Ok(font_id) => CachedFont::Direct(font_id),
-                        Err(error) => CachedFont::Missing(Arc::new(error)),
-                    };
-                    font_ids.with_upgraded(|font_ids| {
-                        font_ids.insert(candidate.clone(), cached.clone());
-                    });
-                    cached
-                };
-                match cached {
+            let mut lookup_font =
+                |candidate: &Font| match self.lookup_font(&mut font_ids, candidate) {
                     CachedFont::Direct(font_id) => Some(font_id),
                     CachedFont::Fallback(_) => None,
                     CachedFont::Missing(error) => {
@@ -672,8 +722,7 @@ impl TextSystem {
                         }
                         None
                     }
-                }
-            };
+                };
 
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)
@@ -1241,6 +1290,47 @@ impl Display for FontStyle {
     }
 }
 
+/// How to align text within the element
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum TextAlign {
+    /// Align the text to the left of the element
+    #[default]
+    Left,
+
+    /// Center the text within the element
+    Center,
+
+    /// Align the text to the right of the element
+    Right,
+}
+
+/// The properties that can be applied to an underline.
+#[derive(
+    Refineable, Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct UnderlineStyle {
+    /// The thickness of the underline.
+    pub thickness: Pixels,
+
+    /// The color of the underline.
+    pub color: Option<Hsla>,
+
+    /// Whether the underline should be wavy, like in a spell checker.
+    pub wavy: bool,
+}
+
+/// The properties that can be applied to a strikethrough.
+#[derive(
+    Refineable, Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct StrikethroughStyle {
+    /// The thickness of the strikethrough.
+    pub thickness: Pixels,
+
+    /// The color of the strikethrough.
+    pub color: Option<Hsla>,
+}
+
 /// A styled run of text, for use in [`crate::TextLayout`].
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct TextRun {
@@ -1410,8 +1500,8 @@ pub struct FontMetrics {
     /// The height of a lowercase x.
     pub x_height: f32,
 
-    /// The outer limits of the area that the font covers.
-    /// Corresponds to the xMin / xMax / yMin / yMax values in the OpenType `head` table
+    /// The font-wide bounds in unscaled, y-up font units, corresponding to the
+    /// OpenType `head` table. Variable instances can extend beyond these bounds.
     pub bounding_box: Bounds<f32>,
 }
 

@@ -64,15 +64,14 @@ impl MetalCanvasDevice {
             }
         };
         let registry_id = metal_device.registryID();
-        let adapter =
-            futures::executor::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
-                .into_iter()
-                .find(|adapter| {
-                    // SAFETY: The hal adapter is only read, while `adapter` is alive.
-                    unsafe { adapter.as_hal::<hal_metal::Api>() }
-                        .is_some_and(|hal| hal.raw_device().registryID() == registry_id)
-                })
-                .context("finding the wgpu Metal adapter of GPUI's device")?;
+        let adapter = gpui::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
+            .into_iter()
+            .find(|adapter| {
+                // SAFETY: The hal adapter is only read, while `adapter` is alive.
+                unsafe { adapter.as_hal::<hal_metal::Api>() }
+                    .is_some_and(|hal| hal.raw_device().registryID() == registry_id)
+            })
+            .context("finding the wgpu Metal adapter of GPUI's device")?;
         let features = wgpu::Features::empty();
         let limits = adapter.limits();
         // SAFETY: The device and queue are live and retained by the wrappers, and the
@@ -146,7 +145,7 @@ impl MetalCanvasDevice {
         record(&mut encoder);
         self.queue.submit([encoder.finish()]);
         // Ready at once on native wgpu.
-        if let Some(error) = futures::executor::block_on(scope.pop()) {
+        if let Some(error) = gpui::block_on(scope.pop()) {
             anyhow::bail!("wgpu canvas commands: {error}");
         }
         self.poll()
@@ -315,8 +314,7 @@ impl CanvasTexture for MetalCanvas {
 mod tests {
     use super::*;
     use crate::metal_renderer::MetalRenderer;
-    use gpui::{Bounds, ContentMask, Corners, ScaledPixels, point, size};
-    use image::Rgba;
+    use gpui::{BgraImage, Bounds, ContentMask, Corners, ScaledPixels, point, size};
     use objc2_metal::MTLCommandBuffer as _;
 
     const SIDE: i32 = 16;
@@ -416,12 +414,10 @@ mod tests {
         pass.draw(0..3, 0..1);
     }
 
-    fn assert_near(actual: Rgba<u8>, expected: [u8; 4], at: (u32, u32)) {
-        let close = actual
-            .0
-            .iter()
-            .zip(expected)
-            .all(|(a, e)| a.abs_diff(e) <= 1);
+    fn assert_near(image: &BgraImage, expected: [u8; 4], at: (u32, u32)) {
+        let [b, g, r, a] = image.pixels()[at.1 as usize * SIDE as usize + at.0 as usize];
+        let actual = [r, g, b, a];
+        let close = actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) <= 1);
         assert!(close, "pixel {at:?}: {actual:?}, expected {expected:?}");
     }
 
@@ -458,8 +454,8 @@ mod tests {
         let first = crate::metal_renderer::read_target(&first_target)?;
         let second = crate::metal_renderer::read_target(&second_target)?;
         for (x, y) in [(0, 0), (8, 8), (15, 15)] {
-            assert_near(*first.get_pixel(x, y), [255, 0, 0, 255], (x, y));
-            assert_near(*second.get_pixel(x, y), [0, 0, 255, 255], (x, y));
+            assert_near(&first, [255, 0, 0, 255], (x, y));
+            assert_near(&second, [0, 0, 255, 255], (x, y));
         }
         Ok(())
     }
@@ -498,8 +494,8 @@ mod tests {
         )?;
         frame.waitUntilCompleted();
         let image = crate::metal_renderer::read_target(&target)?;
-        assert_near(*image.get_pixel(12, 8), [255, 0, 0, 255], (12, 8));
-        assert_near(*image.get_pixel(3, 8), [128, 128, 0, 255], (3, 8));
+        assert_near(&image, [255, 0, 0, 255], (12, 8));
+        assert_near(&image, [128, 128, 0, 255], (3, 8));
         Ok(())
     }
 
@@ -514,7 +510,7 @@ mod tests {
             .commit_canvases(side(), &[(texture, full(), mask, Corners::default(), 1.0)])?;
         frame.waitUntilCompleted();
         let image = crate::metal_renderer::read_target(&target)?;
-        assert_near(*image.get_pixel(8, 8), [0, 0, 0, 0], (8, 8));
+        assert_near(&image, [0, 0, 0, 0], (8, 8));
         Ok(())
     }
 

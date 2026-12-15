@@ -5,7 +5,7 @@ use std::{cell::Cell, cell::RefCell, rc::Rc, sync::Arc};
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, AnyWindowHandle, AppContext as _, Context, HeadlessAppContext,
+    AnyElement, AnyWindowHandle, AppContext as _, BgraImage, Context, HeadlessAppContext,
     InteractiveElement as _, IntoElement, MouseDownEvent, MouseUpEvent, ParentElement as _,
     PlatformInput, Render, StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
     rgb, size,
@@ -13,7 +13,6 @@ use gpui::{
 use gpui_platform::{
     CANVAS_DEPTH_STENCIL_FORMAT, CANVAS_FORMAT, WgpuCanvas, WgpuCanvasFrame, wgpu, wgpu_canvas,
 };
-use image::RgbaImage;
 use wgpu::{Color, CompareFunction as Test, LoadOp, StencilOperation as Stencil, StoreOp};
 
 const BACKGROUND: [u8; 3] = [0, 0, 255];
@@ -228,16 +227,21 @@ impl Harness {
         Ok(Self { cx, window, scale })
     }
 
-    fn frame(&mut self) -> Result<RgbaImage> {
+    fn frame(&mut self) -> Result<BgraImage> {
         self.cx
             .update_window(self.window, |_, window, cx| window.draw(cx).clear(cx))?;
         self.cx.capture_screenshot(self.window)
     }
 
-    fn at(&self, image: &RgbaImage, x: f32, y: f32) -> [u8; 3] {
-        let pixel = image.get_pixel((x * self.scale) as u32, (y * self.scale) as u32);
-        [pixel[0], pixel[1], pixel[2]]
+    fn at(&self, image: &BgraImage, x: f32, y: f32) -> [u8; 3] {
+        let [r, g, b, _] = pixel(image, (x * self.scale) as u32, (y * self.scale) as u32);
+        [r, g, b]
     }
+}
+
+fn pixel(image: &BgraImage, x: u32, y: u32) -> [u8; 4] {
+    let [b, g, r, a] = image.pixels()[y as usize * image.size().width.0 as usize + x as usize];
+    [r, g, b, a]
 }
 
 fn placed(x: f32, y: f32, width: f32, height: f32) -> gpui::Div {
@@ -273,16 +277,12 @@ fn two_canvases_map_one_to_one_at_fractional_scales() -> Result<()> {
             );
             let (ox, oy) = ((x * scale) as u32, (8. * scale) as u32);
             for (dx, dy) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
-                let got = image.get_pixel(ox + dx, oy + dy).0;
+                let got = pixel(&image, ox + dx, oy + dy);
                 let want = [dx as u8, dy as u8, 255 * ((dx + dy) % 2) as u8, 255];
                 assert_eq!(got, want, "canvas pixel ({dx}, {dy}) at scale {scale}");
             }
             for (x, y) in [(ox - 1, oy), (ox, oy - 1), (ox + w, oy), (ox, oy + h)] {
-                assert_eq!(
-                    image.get_pixel(x, y).0,
-                    [0, 0, 255, 255],
-                    "outside at {x},{y}"
-                );
+                assert_eq!(pixel(&image, x, y), [0, 0, 255, 255], "outside at {x},{y}");
             }
         }
     }

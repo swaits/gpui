@@ -76,6 +76,12 @@ fn main() {
 }
 
 #[cfg(all(test, feature = "test-support"))]
+fn pixel(image: &gpui::BgraImage, x: u32, y: u32) -> [u8; 4] {
+    let [b, g, r, a] = image.pixels()[y as usize * image.size().width.0 as usize + x as usize];
+    [r, g, b, a]
+}
+
+#[cfg(all(test, feature = "test-support"))]
 #[test]
 fn clicking_the_right_canvas_leaves_the_left_canvas_alone() -> anyhow::Result<()> {
     use gpui::{HeadlessAppContext, MouseDownEvent, MouseUpEvent, PlatformInput, point, size};
@@ -118,10 +124,10 @@ fn clicking_the_right_canvas_leaves_the_left_canvas_alone() -> anyhow::Result<()
             window.draw(cx).clear(cx);
         })?;
         let image = cx.capture_screenshot(window.into())?;
-        assert_eq!(image.get_pixel(90, 80).0, [50, 110, 137, 255]);
-        assert_eq!(image.get_pixel(180, 80).0, [23, 24, 27, 255]);
+        assert_eq!(pixel(&image, 90, 80), [50, 110, 137, 255]);
+        assert_eq!(pixel(&image, 180, 80), [23, 24, 27, 255]);
         assert_eq!(
-            image.get_pixel(270, 80).0,
+            pixel(&image, 270, 80),
             if click {
                 [94, 121, 101, 255]
             } else {

@@ -2,7 +2,8 @@ use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle,
     ForegroundExecutor, Platform, PlatformDisplay, PlatformHeadlessRenderer,
     PlatformKeyboardLayout, PlatformTextSystem, PromptButton, SharedString, SystemNotification,
-    SystemNotificationResponse, Task, TestDisplay, TestWindow, WindowAppearance, WindowParams,
+    SystemNotificationResponse, Task, WindowAppearance, WindowParams,
+    platform::test::{TestDisplay, TestWindow},
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
@@ -514,14 +515,16 @@ impl Platform for TestPlatform {
             None => None,
         };
         let window_bounds = params.window_bounds;
-        let window = TestWindow::new(
-            handle,
-            params,
-            self.weak.clone(),
-            self.primary_display()
-                .unwrap_or_else(|| Rc::new(TestDisplay::new())),
-            renderer,
-        );
+        let display = params
+            .display_id
+            .and_then(|display_id| {
+                self.displays()
+                    .into_iter()
+                    .find(|display| display.id() == display_id)
+            })
+            .or_else(|| self.primary_display())
+            .unwrap_or_else(|| Rc::new(TestDisplay::new()));
+        let window = TestWindow::new(handle, params, self.weak.clone(), display, renderer);
         match window_bounds {
             crate::WindowBounds::Maximized(_) => crate::PlatformWindow::zoom(&window),
             crate::WindowBounds::Fullscreen(_) => crate::PlatformWindow::toggle_fullscreen(&window),

@@ -5,12 +5,11 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, AnyView, AnyWindowHandle, App, AppContext as _, Context, ElementId, Entity,
-    HeadlessAppContext, IntoElement, Render, StyleRefinement, Window, deferred, div, prelude::*,
-    px, rgb, size,
+    AnyElement, AnyView, AnyWindowHandle, App, AppContext as _, BgraImage, Context, ElementId,
+    Entity, HeadlessAppContext, IntoElement, Render, StyleRefinement, Window, deferred, div,
+    prelude::*, px, rgb, size,
 };
 use gpui_platform::{WgpuCanvas, wgpu, wgpu_canvas};
-use image::RgbaImage;
 
 /// Not black, not a primary: a wrong blend or a wrong opacity shows in every channel.
 const BACKGROUND: [u8; 3] = [32, 64, 128];
@@ -82,7 +81,7 @@ impl Harness {
         Ok(Self(cx, window.into()))
     }
 
-    fn frame(&mut self) -> Result<RgbaImage> {
+    fn frame(&mut self) -> Result<BgraImage> {
         let Self(cx, window) = self;
         cx.update_window(*window, |_, window, cx| window.draw(cx).clear(cx))?;
         cx.capture_screenshot(*window)
@@ -107,8 +106,10 @@ fn over_background(color: [f64; 4], opacity: f64) -> [u8; 3] {
 }
 
 #[track_caller]
-fn assert_pixel(image: &RgbaImage, x: u32, y: u32, want: [u8; 3]) {
-    let got = image.get_pixel(x, y).0;
+fn assert_pixel(image: &BgraImage, x: u32, y: u32, want: [u8; 3]) {
+    let width = image.size().width.0 as u32;
+    let [b, g, r, _] = image.pixels()[(y * width + x) as usize];
+    let got = [r, g, b];
     assert!(
         (0..3).all(|i| got[i].abs_diff(want[i]) <= 2),
         "pixel ({x}, {y}) was {got:?}, expected {want:?}"

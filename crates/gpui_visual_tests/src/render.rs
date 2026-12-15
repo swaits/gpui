@@ -130,13 +130,12 @@ impl SceneRenderer {
     pub fn new() -> Result<Self> {
         gpui_platform::current_headless_renderer()?
             .context("this platform has no headless renderer")?;
-        let mut cx = HeadlessAppContext::with_platform(
+        let cx = HeadlessAppContext::with_platform(
             gpui_platform::current_text_system(),
             Arc::new(()),
             gpui_platform::current_headless_renderer,
         );
         cx.text_system().add_fonts(bundled_fonts()?)?;
-        cx.update(|app| app.svg_renderer().init_test_fonts(FONTS));
         Ok(Self { cx })
     }
 
@@ -220,7 +219,7 @@ impl SceneRenderer {
                 })?;
             }
             self.settle(window)?;
-            images.push(self.cx.capture_screenshot(window)?);
+            images.push(self.capture_rgba(window)?);
         }
         self.cx
             .update_window(window, |_, window, _| window.remove_window())?;
@@ -258,10 +257,17 @@ impl SceneRenderer {
             images.push(RenderedImage {
                 frame: frame.name,
                 file_stem: variant.file_stem(scene, frame),
-                image: self.cx.capture_screenshot(window)?,
+                image: self.capture_rgba(window)?,
             });
         }
         Ok(images)
+    }
+
+    fn capture_rgba(&mut self, window: AnyWindowHandle) -> Result<RgbaImage> {
+        let image = self.cx.capture_screenshot(window)?;
+        let size = image.size();
+        RgbaImage::from_raw_bgra(size.width.into(), size.height.into(), image.into_bytes())
+            .context("converting screenshot to RGBA for comparison")
     }
 
     /// Draws until loading images and other tasks the first draw started have finished.

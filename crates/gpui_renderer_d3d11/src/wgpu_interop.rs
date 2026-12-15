@@ -536,10 +536,15 @@ mod tests {
         (cx, window)
     }
 
-    fn frame(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> image::RgbaImage {
+    fn frame(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> gpui::BgraImage {
         cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
             .expect("draw");
         cx.capture_screenshot(window).expect("screenshot")
+    }
+
+    fn pixel(image: &gpui::BgraImage, x: u32, y: u32) -> [u8; 4] {
+        let [b, g, r, a] = image.pixels()[y as usize * image.size().width.0 as usize + x as usize];
+        [r, g, b, a]
     }
 
     fn placed(x: f32, y: f32, width: f32, height: f32) -> gpui::Div {
@@ -567,9 +572,9 @@ mod tests {
             let before = calls.borrow().len();
             let image = frame(&mut cx, window);
             assert_eq!(calls.borrow().len(), before + 1, "one call a frame");
-            assert_eq!(image.get_pixel(20, 20).0, color.get(), "frame {index}");
-            assert_eq!(image.get_pixel(30, 20).0, BLUE, "clipped away");
-            assert_eq!(image.get_pixel(9, 9).0, WHITE, "drawn over the canvas");
+            assert_eq!(pixel(&image, 20, 20), color.get(), "frame {index}");
+            assert_eq!(pixel(&image, 30, 20), BLUE, "clipped away");
+            assert_eq!(pixel(&image, 9, 9), WHITE, "drawn over the canvas");
         }
     }
 
@@ -584,7 +589,7 @@ mod tests {
                 .child(child)
                 .into_any_element()
         });
-        let got = frame(&mut cx, window).get_pixel(20, 20).0;
+        let got = pixel(&frame(&mut cx, window), 20, 20);
         // Red at alpha 128/255 times 0.5 over blue. The background fades nothing: it is outside.
         for (channel, want) in [64u8, 0, 191].into_iter().enumerate() {
             assert!(got[channel].abs_diff(want) <= 2, "{got:?}");
@@ -617,8 +622,8 @@ mod tests {
             } else {
                 BLUE
             };
-            assert_eq!(image.get_pixel(4, 4).0, at_first);
-            assert_eq!(image.get_pixel(36, 36).0, [0, 255, 0, 255]);
+            assert_eq!(pixel(&image, 4, 4), at_first);
+            assert_eq!(pixel(&image, 36, 36), [0, 255, 0, 255]);
         }
         assert_eq!(
             *first.borrow(),

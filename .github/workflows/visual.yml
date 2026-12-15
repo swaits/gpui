@@ -236,6 +236,21 @@ jobs:
           # Pages looks up artifacts across all attempts of the same run.
           name: &pages-artifact github-pages-${{ github.run_attempt }}
           path: visual/site
+      - name: Wait for the Pages artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_ARTIFACT: *pages-artifact
+        run: |
+          source .github/scripts/visual-artifacts.sh
+          # deploy-pages lists artifacts only once, sometimes before the upload appears.
+          for delay in 0 1 2 4 8 16; do
+            sleep "$delay"
+            artifact=$(live_artifacts "$GITHUB_RUN_ID" "^${PAGES_ARTIFACT}$")
+            if [[ -n "$artifact" ]]; then
+              exit 0
+            fi
+          done
+          die "$PAGES_ARTIFACT did not appear in the artifacts for run $GITHUB_RUN_ID."
       - name: Deploy the site
         id: deploy
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

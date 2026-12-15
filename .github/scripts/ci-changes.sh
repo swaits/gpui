@@ -2,8 +2,7 @@
 # Decide which CI jobs a change needs.
 #
 # Reads NUL-separated changed paths on stdin and prints `job=true|false` lines
-# for run_tests.yml. Pass `--all` to request every job without reading paths.
-# With `--merge-group`, only documentation-only diffs can skip the full suite.
+# for run_tests.yml and check_docs.yml. Pass `--all` to request every job.
 #
 # A path that no rule recognizes requests every job, so new files and
 # directories are checked in full until they are classified here.
@@ -18,6 +17,8 @@ scripts=false   # script and workflow linters (ShellCheck, actionlint, zizmor)
 linux=false     # platform smokes and backend checks, one per backend
 windows=false
 web=false
+guide_host=
+testing_guide=false
 
 # The crates whose tests the native jobs run, as their directories under
 # `crates/`, along with the crates that depend on them. A change outside crate
@@ -26,6 +27,7 @@ test_crates=()
 test_workspace=false
 
 all() {
+    testing_guide=true
     miri=true deps=true scripts=true test_workspace=true
     natives
     platforms
@@ -41,6 +43,7 @@ platforms() {
 
 classify() {
     local path="$1"
+    local backend=
 
     case "$path" in
         website/*) ;;
@@ -61,16 +64,17 @@ classify() {
 
         # Manifests and build scripts are resolved and compiled on every
         # host, even for a crate whose source is gated to one platform.
-        crates/*/Cargo.toml | crates/*/build.rs) natives; platforms; test_workspace=true ;;
+        crates/*/Cargo.toml | crates/*/build.rs) natives; platforms ;;
 
         # These backends are gated at the crate root, so their source only
         # reaches the hosts and smokes that compile it.
         crates/gpui_platform_linux/*) native_linux=true linux=true ;;
-        crates/gpui_platform_windows/* | crates/gpui_renderer_d3d11/*) native_windows=true windows=true ;;
-        crates/gpui_platform_macos/* | crates/gpui_platform_apple/*) native_macos=true ;;
+        crates/gpui_platform_windows/* | crates/gpui_renderer_d3d11/*) native_windows=true windows=true backend=windows ;;
+        crates/gpui_platform_macos/* | crates/gpui_platform_apple/* | crates/gpui_renderer_metal/*) native_macos=true backend=macos ;;
 
         # The iOS simulator smoke runs in daily.yml instead of on pull requests.
-        crates/gpui_platform_ios/* | .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh) ;;
+        crates/gpui_platform_ios/*) backend=ios ;;
+        .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh) ;;
 
         # The visual tests run in visual.yml instead of on pull requests, but
         # Clippy still checks the crate on every host.
@@ -110,8 +114,23 @@ classify() {
         *) all ;;
     esac
 
+    # Skip the Linux guide only for one non-Linux backend and its notes.
+    # Paths ignored by the native jobs (notably docs) still need the guide.
+    if [[ "$path" != release_notes/*/*.md ]]; then
+        case "${path#crates/*/}" in
+            */Cargo.lock | */rust-toolchain | */rust-toolchain.toml) testing_guide=true ;;
+            src/* | examples/*) ;;
+            *) testing_guide=true ;;
+        esac
+        if [[ -z "$backend" || ( -n "$guide_host" && "$guide_host" != "$backend" ) ]]; then
+            testing_guide=true
+        fi
+        guide_host=$backend
+    fi
+
     case "$path" in
-        crates/*/Cargo.toml | crates/*/build.rs | crates/gpui_visual_tests/*) ;;
+        crates/*/Cargo.toml | crates/*/build.rs) test_workspace=true ;;
+        crates/gpui_visual_tests/*) ;;
         crates/*/*)
             path="${path#crates/}"
             test_crates+=("${path%%/*}")
@@ -123,15 +142,6 @@ if [[ "${1:-}" == --all ]]; then
     all
 else
     while IFS= read -r -d '' path; do
-        if [[ "${1:-}" == --merge-group ]]; then
-            # Crate Markdown can be included in rustdoc. Keep reading the
-            # entire diff even after requesting all jobs so git can finish.
-            case "$path" in
-                crates/*) all; continue ;;
-                docs/* | .agents/* | .claude/* | *.md) ;;
-                *) all; continue ;;
-            esac
-        fi
         classify "$path"
     done
 fi
@@ -151,7 +161,11 @@ if [[ "$test_workspace" == false ]]; then
     test_scope=$(printf '%s\n' "${test_crates[@]}" | sort -u | paste -sd ' ' -)
 fi
 
-for job in native native_linux native_macos native_windows miri deps scripts platform linux windows web; do
+if [[ -z "$guide_host" ]]; then
+    testing_guide=true
+fi
+
+for job in native native_linux native_macos native_windows miri deps scripts platform linux windows web testing_guide; do
     echo "$job=${!job}"
 done
 echo "test_crates=$test_scope"
