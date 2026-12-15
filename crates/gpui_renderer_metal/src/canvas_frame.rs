@@ -2,8 +2,8 @@
 //! Free of Metal, so it runs on any wgpu device.
 
 use anyhow::{Context as _, Result};
-use gpui::{DevicePixels, GlobalElementId, GpuCanvas, Size, size};
-use gpui_renderer_wgpu::paint_wgpu_canvas;
+use gpui::{DevicePixels, GlobalElementId, GpuCanvas, Size};
+use gpui_renderer_wgpu::{canvas_size, paint_wgpu_canvas};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
 /// A texture kept for one canvas id.
@@ -27,12 +27,16 @@ pub(crate) fn paint_frame<T: CanvasTexture>(
 ) {
     let mut seen = FxHashSet::default();
     let mut painted = FxHashSet::default();
+    let limit = device.limits().max_texture_dimension_2d;
     for canvas in canvases {
+        let Some(size) = canvas_size(canvas, limit) else {
+            continue;
+        };
         if !seen.insert(&canvas.id) {
             continue;
         }
         let target = targets.entry(canvas.id.clone()).or_default();
-        match paint_one(target, canvas, gpu, device, queue, encoder) {
+        match paint_one(target, canvas, size, gpu, device, queue, encoder) {
             Ok(()) => _ = painted.insert(&canvas.id),
             Err(error) => log::error!("wgpu_canvas {}: {error:#}", canvas.id),
         }
@@ -43,17 +47,12 @@ pub(crate) fn paint_frame<T: CanvasTexture>(
 fn paint_one<T: CanvasTexture>(
     target: &mut T,
     canvas: &GpuCanvas,
+    size: Size<DevicePixels>,
     gpu: &T::Gpu,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     encoder: &mut wgpu::CommandEncoder,
 ) -> Result<()> {
-    let physical = canvas.bounds.size;
-    let limit = device.limits().max_texture_dimension_2d as f32;
-    let size = size(
-        DevicePixels(physical.width.0.round().clamp(1.0, limit) as i32),
-        DevicePixels(physical.height.0.round().clamp(1.0, limit) as i32),
-    );
     let new_target = target.resize(gpu, size)?;
     let (view, depth_stencil) = target.attachments().context("canvas target")?;
     if new_target {

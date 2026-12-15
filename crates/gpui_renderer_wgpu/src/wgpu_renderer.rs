@@ -1680,33 +1680,34 @@ impl WgpuRendererCore {
     /// The sprites that draw the GPU canvases' targets, one per canvas in scene order.
     fn canvas_sprites(&self, scene: &Scene) -> Vec<PolychromeSprite> {
         // Instances are uploaded before the callbacks allocate their targets.
-        // Repeated ids sample the texture sized by the first occurrence.
+        // Repeated ids sample the texture sized by the first eligible occurrence.
         let mut sizes = FxHashMap::default();
         scene
             .gpu_canvases
             .iter()
-            .map(|canvas| PolychromeSprite {
-                order: canvas.order,
-                pad: 0,
-                tile: AtlasTile {
-                    texture_id: AtlasTextureId {
-                        index: 0,
-                        kind: AtlasTextureKind::Polychrome,
+            .map(|canvas| {
+                // Keep the scene index even when a skipped canvas shares a live id.
+                let (bounds, size) = canvas_size(canvas, self.max_texture_size)
+                    .map(|size| (canvas.bounds, *sizes.entry(&canvas.id).or_insert(size)))
+                    .unwrap_or_default();
+                PolychromeSprite {
+                    order: canvas.order,
+                    pad: 0,
+                    tile: AtlasTile {
+                        texture_id: AtlasTextureId {
+                            index: 0,
+                            kind: AtlasTextureKind::Polychrome,
+                        },
+                        tile_id: TileId(0),
+                        padding: 0,
+                        bounds: Bounds::new(Default::default(), size),
                     },
-                    tile_id: TileId(0),
-                    padding: 0,
-                    bounds: Bounds::new(
-                        Default::default(),
-                        *sizes
-                            .entry(&canvas.id)
-                            .or_insert_with(|| canvas_size(&canvas.bounds, self.max_texture_size)),
-                    ),
-                },
-                grayscale: false.into(),
-                opacity: canvas.opacity,
-                bounds: canvas.bounds,
-                content_mask: canvas.content_mask,
-                corner_radii: Default::default(),
+                    grayscale: false.into(),
+                    opacity: canvas.opacity,
+                    bounds,
+                    content_mask: canvas.content_mask,
+                    corner_radii: Default::default(),
+                }
             })
             .collect()
     }
@@ -3435,6 +3436,59 @@ mod tests {
             assert_eq!(rgb(&image, 4, 4), [0, 0, 0]);
             assert_eq!(renderer.core.canvases.len(), 0);
             assert!(calls.borrow().is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn invalid_canvas_extents_are_skipped_and_thin_strips_are_clamped() -> anyhow::Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let calls = Calls::default();
+            let paint = clearing(GREEN, &calls);
+            let mut frame = scene([canvas("a", bounds(0., 0., 8.), &paint).into()]);
+            let limit = renderer.core.max_texture_size;
+            let target = device_size(16, 16);
+            for invalid in [
+                0.,
+                -3.,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::MAX,
+            ] {
+                frame.gpu_canvases[0].bounds.size.width = invalid.into();
+                renderer.render_scene(&frame, target)?;
+                assert!(calls.borrow().is_empty(), "invalid width {invalid}");
+                assert!(renderer.core.canvases.is_empty());
+            }
+            let size = &mut frame.gpu_canvases[0].bounds.size;
+            size.width = (limit as f32 * 2.).into();
+            size.height = 4.6.into();
+            renderer.render_scene(&frame, target)?;
+            assert_eq!(*calls.borrow(), [(device_size(limit as i32, 5), true, 2.)]);
+            Ok(())
+        }
+
+        #[test]
+        fn only_eligible_canvases_choose_the_target_and_sample_it() -> anyhow::Result<()> {
+            let mut renderer = WgpuHeadlessRenderer::new()?;
+            let foreign: Rc<dyn Any> = Rc::new(7_u32);
+            let calls = Calls::default();
+            let paint = clearing(GREEN, &calls);
+            let huge = renderer.core.max_texture_size as f32 + 1.;
+            let frame = scene([
+                canvas("a", bounds(0., 0., 4.), &foreign).into(),
+                canvas("a", bounds(32., 0., huge), &paint).into(),
+                canvas("a", bounds(8., 0., 8.), &paint).into(),
+                canvas("a", bounds(16., 0., 12.), &paint).into(),
+            ]);
+            let image = renderer.render_scene_to_image(&frame, device_size(32, 16))?;
+            assert_eq!(*calls.borrow(), [(device_size(8, 8), true, 2.)]);
+            assert_eq!(rgb(&image, 2, 2), [0, 0, 0]);
+            assert_eq!(rgb(&image, 12, 4), [0, 255, 0]);
+            assert_eq!(rgb(&image, 26, 4), [0, 255, 0]);
+            let sprites = renderer.core.canvas_sprites(&frame);
+            assert_eq!(sprites[2].tile.bounds.size, device_size(8, 8));
+            assert_eq!(sprites[3].tile.bounds.size, device_size(8, 8));
             Ok(())
         }
 

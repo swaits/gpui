@@ -13,7 +13,7 @@
 
 use gpui::{
     App, Bounds, DevicePixels, Element, ElementId, GlobalElementId, GpuCanvas, InspectorElementId,
-    LayoutId, Pixels, Refineable as _, ScaledPixels, Size, Style, StyleRefinement, Styled, Window,
+    LayoutId, Pixels, Refineable as _, Size, Style, StyleRefinement, Styled, Window,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use std::{any::Any, cell::RefCell, rc::Rc};
@@ -209,12 +209,25 @@ pub fn paint_wgpu_canvas(
     Ok(())
 }
 
-/// The size in physical pixels of a canvas laid out at `bounds`.
-pub(crate) fn canvas_size(bounds: &Bounds<ScaledPixels>, limit: u32) -> Size<DevicePixels> {
-    Size {
-        width: DevicePixels(bounds.size.width.0.round().max(1.0).min(limit as f32) as i32),
-        height: DevicePixels(bounds.size.height.0.round().max(1.0).min(limit as f32) as i32),
+/// Physical target for a wgpu canvas. Bound the unclamped area so a thin strip
+/// can still draw without turning an unbounded layout into a device-sized square.
+#[doc(hidden)]
+pub fn canvas_size(canvas: &GpuCanvas, limit: u32) -> Option<Size<DevicePixels>> {
+    let Size { width, height } = canvas.bounds.size;
+    let (width, height) = (width.0, height.0);
+    if !canvas.paint.is::<CanvasPaint>()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || f64::from(width) * f64::from(height) > f64::from(limit) * f64::from(limit)
+    {
+        return None;
     }
+    Some(Size {
+        width: DevicePixels(width.round().max(1.0).min(limit as f32) as i32),
+        height: DevicePixels(height.round().max(1.0).min(limit as f32) as i32),
+    })
 }
 
 /// The renderer's textures for canvases, one per element id.
@@ -233,7 +246,7 @@ pub(crate) struct CanvasTarget {
 impl CanvasTargets {
     /// Calls each canvas's paint once into its target, recording on `encoder`, and frees the
     /// targets of canvases not in `canvases`. A canvas id that appears twice is painted once,
-    /// at its first size, and each occurrence draws that target.
+    /// at its first eligible size, and each eligible occurrence draws that target.
     pub(crate) fn paint(
         &mut self,
         canvases: &[GpuCanvas],
@@ -245,19 +258,12 @@ impl CanvasTargets {
     ) {
         let mut painted = FxHashSet::default();
         for canvas in canvases {
+            let Some(size) = canvas_size(canvas, max_texture_size) else {
+                continue;
+            };
             if !painted.insert(&canvas.id) {
                 continue;
             }
-            // Keep thin strips drawable without allocating a full device-sized square
-            // for an unbounded layout. Ignore callbacks owned by another renderer.
-            if !canvas.paint.is::<CanvasPaint>()
-                || canvas.bounds.size.width.0 * canvas.bounds.size.height.0
-                    > (max_texture_size as f32).powi(2)
-            {
-                self.targets.remove(&canvas.id);
-                continue;
-            }
-            let size = canvas_size(&canvas.bounds, max_texture_size);
             let reuse = self.targets.get(&canvas.id).is_some_and(|t| t.size == size);
             if !reuse {
                 let view = create_texture(
