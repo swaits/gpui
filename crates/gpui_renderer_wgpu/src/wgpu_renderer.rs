@@ -3567,6 +3567,20 @@ mod tests {
         }
 
         #[test]
+        fn a_rejected_frame_without_canvases_is_not_replayed() -> anyhow::Result<()> {
+            let (context, format) = WgpuContext::create_headless()?;
+            let mut renderer = WgpuHeadlessRenderer::from_context(context, format);
+            let size = device_size(8, 8);
+            renderer.render_scene(&Scene::default(), size)?;
+            // The target is invalid for every submission, even without canvas commands.
+            renderer.render_target.as_ref().unwrap().texture.destroy();
+            let before = renderer.observed_error_generation;
+            assert!(renderer.render_scene(&Scene::default(), size).is_err());
+            assert_eq!(renderer.observed_error_generation - before, 1);
+            Ok(())
+        }
+
+        #[test]
         fn rejected_canvas_commands_force_every_target_to_be_redrawn() -> anyhow::Result<()> {
             // Keep deliberate device errors out of the shared headless device.
             let (context, format) = WgpuContext::create_headless()?;
@@ -3742,6 +3756,14 @@ mod tests {
             renderer.render_scene(&frame, device_size(16, 16))?;
             let too_large = device_size(renderer.core.max_texture_size as i32 + 1, 16);
             assert!(renderer.render_scene(&frame, too_large).is_err());
+
+            // Fail before the first pass, when there are no GPU queries to release.
+            renderer.core.instance_data_capacity = 0;
+            renderer.core.max_instance_data_size = 0;
+            let error = renderer
+                .render_scene(&frame, device_size(16, 16))
+                .unwrap_err();
+            assert!(error.to_string().contains("scene too large"));
             assert_eq!(calls.borrow().len(), 1);
             assert_eq!(renderer.core.canvases.len(), 1);
             Ok(())
