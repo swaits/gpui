@@ -99,6 +99,38 @@ jobs:
           gate(r, 'let shader = device.create_shader_module', 'SHADER')
           gate(r, 'device.create_render_pipeline(', 'PIPELINE')
           gate(d, 'self.submit(encoder, scope)?;', 'SUBMIT')
+          # Use in-process coordination only for the first render in each test.
+          guard(d,'self.submit(encoder, scope)?;', 'SUBMIT')
+          insert(d,'self.written_value += 1;', '''
+              if std::env::var_os("GPUI_WAIT_SUBMIT").is_some() {
+                  self.device.poll(wgpu::PollType::wait_indefinitely())?;
+              }
+          ''')
+          # Distinguish native queue submission from CPU encoding.
+          subst(d, 'let submission = self.queue.submit([encoder.finish()]);','''let buffer = encoder.finish();
+              eprintln!("Stage {:?} finished encoding", std::thread::current().name());
+              let submission = self.queue.submit([buffer]);
+              eprintln!("Stage {:?} submitted", std::thread::current().name());''')
+          gate(d, 'let submission = self.queue.submit([buffer]);','QUEUE')
+          guard(d, 'let submission = self.queue.submit([buffer]);', 'QUEUE')
+          # Simultaneous GPU applications using one wgpu device and queue.
+          s=d.read_text()
+          i=s.index('let (device12, queue) = ready(adapter.request_device')
+          j=s.index('        // wgpu\'s default handler',i)
+          request=s[i:j].strip().removeprefix('let (device12, queue) = ').removesuffix(';')
+          subst(d, s[i:j], '''eprintln!("Stage adapter {:?}", adapter.get_info());
+              let (device12, queue) = if std::env::var_os("GPUI_COMMON").is_some() {
+                  static SHARED: OnceLock<(wgpu::Device,wgpu::Queue)> = OnceLock::new();
+                  SHARED.get_or_init(|| -> (wgpu::Device, wgpu::Queue) { '''+request.replace('??','.unwrap().unwrap()')+''' }).clone()
+              } else { '''+request+''' };
+              ''')
+          # Synchronize recording and submission separately.
+          gate(d, 'targets.paint(', 'PAINT')
+          gate(d, 'self.context.Wait(&self.written.d3d11', 'AFTER')
+          insert(d,'let d3d11: ID3D11Device1 = devices.device.cast()', '''{
+                static FIRST: OnceLock<ID3D12Device> = OnceLock::new();
+                eprintln!("Stage native_device_shared {}", FIRST.get_or_init(||d3d12.clone())==&d3d12);
+              }''')
 
           PYCODE
           python -u - <<'PYCODE'
@@ -107,22 +139,30 @@ jobs:
           exe,=[x['executable'] for x in map(json.loads,lines) if x.get('executable') and x['target']['name']=='wgpu_teapot']
           filters=['tests::only_changed_targets_are_drawn','tests::phone_frame_contains_the_lit_teapot_below_the_toolbar','--exact','--test-threads=2','--nocapture']
           failures=0
-          for case in ('default','TLS','LOCK_DEVICE','LOCK_SHADER','NO_LABELS','LOCK_INTEROP','SYNC_DEVICE','SYNC_SHADER','SYNC_PIPELINE','SYNC_SUBMIT'):
-              count = 20 if case in ('default','TLS','LOCK_DEVICE','LOCK_SHADER') else 12
+          cases = ('default','SYNC_SUBMIT','SYNC_SUBMIT+LOCK_DEVICE','SYNC_SUBMIT+LOCK_SHADER','SYNC_SUBMIT+LOCK_SUBMIT','SYNC_SUBMIT+LOCK_SUBMIT+WAIT_SUBMIT','SYNC_QUEUE','SYNC_QUEUE+LOCK_QUEUE','SYNC_QUEUE+COMMON','SYNC_QUEUE+TLS','SYNC_QUEUE+NO_DEBUG','SYNC_QUEUE+FXC','SYNC_QUEUE+SINGLE','SYNC_QUEUE+LOCK_DEVICE+LOCK_SHADER','SYNC_QUEUE+SYNC_AFTER')
+          for case in cases:
+              count = 12
               fail=0
               print('::group::'+case,flush=True)
               for i in range(count):
                   env=os.environ.copy()
-                  if case!='default': env['GPUI_'+case]='1'
+                  for switch in case.split('+'): env['GPUI_'+switch]='1'
                   env['GPUI_TRACE_PAIR']='1'
-                  p=subprocess.run([exe,*filters],capture_output=True,text=True,errors="replace",env=env,timeout=35)
+                  try:
+                      p=subprocess.run([exe,*filters],capture_output=True,text=True,errors="replace",env=env,timeout=28)
+                  except subprocess.TimeoutExpired:
+                      print('Failure',case,i,'timeout',flush=True)
+                      fail+=1
+                      break
                   output=p.stdout+p.stderr
+                  if i==0:
+                      print('\n'.join(x for x in output.splitlines() if 'Stage adapter' in x or 'Stage native_device_shared' in x),flush=True)
                   if p.returncode:
                       fail+=1
                       steps=[x for x in output.splitlines() if 'Stage ' in x]
                       print('Failure',case,i,hex(p.returncode&0xffffffff),flush=True)
-                      if fail==1 or not steps: print(output,flush=True)
-                      else: print('\n'.join(steps[-5:]),flush=True)
+                      if not steps or p.returncode==101: print(output,flush=True)
+                      else: print('\n'.join(steps[-6:]),flush=True)
                   elif '2 passed;' not in output: raise ValueError(output)
               failures+=fail
               print('Result',case,count-fail,'out of',count,'failed', fail,flush=True)
@@ -130,3 +170,12 @@ jobs:
           if failures: raise SystemExit('A concurrent example test failed')
 
           PYCODE
+      - name: Identify faulting rendering module from Windows application events
+        if: always()
+        shell: pwsh
+        run: |
+          $records = Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000;StartTime=(Get-Date).AddHours(-1)} -ErrorAction SilentlyContinue | Where-Object { $_.Properties[0].Value -like 'wgpu_teapot*' }
+          Write-Host "Result Application errors for wgpu_teapot $(@($records).Count)"
+          $records | Group-Object { "$($_.Properties[3].Value) $($_.Properties[4].Value) $($_.Properties[6].Value) $($_.Properties[7].Value)" } | ForEach-Object { Write-Host "Result Module $($_.Name) occurrences $($_.Count)" }
+          $warp = Get-Item "$env:SystemRoot/System32/d3d10warp.dll"
+          Write-Host "Result WARP $($warp.VersionInfo.FileVersion)"
