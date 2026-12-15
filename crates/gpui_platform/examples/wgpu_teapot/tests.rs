@@ -361,23 +361,26 @@ mod view {
     }
 }
 
+#[cfg(feature = "test-support")]
+fn headless_app() -> anyhow::Result<gpui::HeadlessAppContext> {
+    let cx = gpui::HeadlessAppContext::with_platform(
+        gpui_platform::current_text_system(),
+        std::sync::Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    // Minimal headless machines may have no system fonts.
+    let font = include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+    cx.text_system().add_fonts(vec![font.as_slice().into()])?;
+    Ok(cx)
+}
+
 /// Exercise the actual example and the platform compositor, including the MSAA resolve.
 #[cfg(feature = "test-support")]
 #[test]
 fn phone_frame_contains_the_lit_teapot_below_the_toolbar() -> anyhow::Result<()> {
-    use gpui::{AppContext as _, DevicePixels, HeadlessAppContext, px, size};
-    use std::sync::Arc;
+    use gpui::{AppContext as _, DevicePixels, px, size};
 
-    let mut cx = HeadlessAppContext::with_platform(
-        gpui_platform::current_text_system(),
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
-    // Minimal headless machines may have no system fonts.
-    cx.text_system()
-        .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
-            "../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
-        ))])?;
+    let mut cx = headless_app()?;
     let window = cx.open_window(size(px(360.), px(640.)), |_, cx| {
         cx.new(|_| crate::TeapotView::default())
     })?;
@@ -407,7 +410,7 @@ fn phone_frame_contains_the_lit_teapot_below_the_toolbar() -> anyhow::Result<()>
 fn only_changed_targets_are_drawn() -> anyhow::Result<()> {
     use crate::{CachedRenderer, TeapotView};
     use gpui::{ElementId, Entity, HeadlessAppContext, Window, WindowHandle, prelude::*, px};
-    use std::{rc::Rc, sync::Arc};
+    use std::rc::Rc;
 
     /// Shows the view and gives the test the renderer it uses in this window.
     struct Root(Entity<TeapotView>, CachedRenderer);
@@ -420,9 +423,7 @@ fn only_changed_targets_are_drawn() -> anyhow::Result<()> {
             self.0.clone()
         }
     }
-    let text = gpui_platform::current_text_system();
-    let renderer = gpui_platform::current_headless_renderer;
-    let cx = &mut HeadlessAppContext::with_platform(text, Arc::new(()), renderer);
+    let cx = &mut headless_app()?;
     let view = cx.new(|_| TeapotView::default());
     let full = gpui::size(px(90.), px(120.));
     let mut open = || {

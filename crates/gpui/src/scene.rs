@@ -1631,16 +1631,20 @@ mod tests {
     #[test]
     fn gpu_canvases_side_by_side_share_a_batch_in_paint_order() {
         let mut scene = Scene::default();
+        // Only the primitives at x = 0 overlap, so b must sort alongside a, ahead of c.
         scene.insert_primitive(gpu_canvas(0., "a"));
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(gpu_canvas(0., "c"));
         scene.insert_primitive(gpu_canvas(20., "b"));
         scene.insert_primitive(quad(40.));
-        assert_eq!(batch_labels(&mut scene), ["quads (1)", "gpu canvases (2)"]);
-        let ids: Vec<String> = scene
-            .gpu_canvases
-            .iter()
-            .map(|c| c.id.to_string())
-            .collect();
-        assert_eq!(ids, ["a", "b"]);
+        let one_quad = "quads (1)";
+        assert_eq!(
+            batch_labels(&mut scene),
+            [one_quad, "gpu canvases (2)", one_quad, "gpu canvases (1)"]
+        );
+        assert_eq!(scene.quads[0].bounds, square(40.));
+        let ids = scene.gpu_canvases.iter().map(|c| c.id.to_string());
+        assert_eq!(ids.collect::<Vec<_>>(), ["a", "b", "c"]);
     }
 
     #[test]

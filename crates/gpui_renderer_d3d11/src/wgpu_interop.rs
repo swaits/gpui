@@ -102,9 +102,16 @@ impl WgpuInteropState {
         let Self::Ready(interop) = self else {
             return;
         };
-        // Discard the entire batch on unwind, including any partially recorded targets.
-        let result = catch_unwind(AssertUnwindSafe(|| interop.paint(canvases)))
-            .unwrap_or_else(|_| Err(anyhow!("wgpu canvas paint panicked")));
+        // A later callback panic must not hide device loss during target allocation.
+        let mut loss = OnceCell::new();
+        let result = catch_unwind(AssertUnwindSafe(|| interop.paint(canvases, &mut loss)))
+            .unwrap_or_else(|_| {
+                let message = "wgpu canvas paint panicked";
+                match loss.into_inner() {
+                    Some(error) => Err(error.context(message)),
+                    None => Err(anyhow!(message)),
+                }
+            });
         if let Err(error) = result {
             interop.targets.clear();
             if native_device_lost(&error)
@@ -195,7 +202,7 @@ impl WgpuInterop {
 
     /// Calls each canvas's paint once (the first eligible occurrence), submits them in one go and
     /// orders them on the GPU between the last frame's D3D11 reads and this frame's.
-    fn paint(&mut self, canvases: &[GpuCanvas]) -> Result<()> {
+    fn paint(&mut self, canvases: &[GpuCanvas], loss: &mut OnceCell<anyhow::Error>) -> Result<()> {
         let limit = self.device.limits().max_texture_dimension_2d;
         if !canvases
             .iter()
@@ -221,7 +228,6 @@ impl WgpuInterop {
             let mut targets = std::mem::take(&mut self.targets);
             // CanvasTargets isolates allocation failures per slot, but raw DXGI device
             // loss invalidates the whole batch even if wgpu still considers it valid.
-            let device_loss = OnceCell::new();
             targets.paint(
                 canvases,
                 &self.device,
@@ -231,7 +237,7 @@ impl WgpuInterop {
                 |size, encoder| {
                     let (view, srv) = match self.create_target(size) {
                         Err(error) if native_device_lost(&error) => {
-                            let _ = device_loss.set(error);
+                            let _ = loss.set(error);
                             return Err(anyhow!("canvas device lost"));
                         }
                         result => result?,
@@ -240,7 +246,7 @@ impl WgpuInterop {
                     Ok((view, srv))
                 },
             );
-            if let Some(error) = device_loss.into_inner() {
+            if let Some(error) = loss.take() {
                 return Err(error);
             }
             targets.transition_to_present(&mut encoder);
