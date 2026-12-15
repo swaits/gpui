@@ -3021,6 +3021,7 @@ mod frame_tests {
 
         window.frame_loop.set(FrameLoop::RetryScheduled);
         window.retry_timer_fired(Instant::now());
+        window.state.borrow_mut().presentation = PresentationState::RetryAfterPresent;
         configure(6, 800, 600, &[xdg_toplevel::State::Fullscreen]);
         drain(); // Covers the resize without drawing before the retry.
         assert!(window.needs_dispatch(FrameRequestSource::LocalSchedule));
