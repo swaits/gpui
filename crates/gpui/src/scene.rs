@@ -1633,6 +1633,21 @@ mod tests {
     }
 
     #[test]
+    fn gpu_canvas_debug_includes_its_element_id() {
+        let canvas = gpu_canvas(0., "diagnostic-canvas");
+        assert!(format!("{canvas:?}").contains("id: diagnostic-canvas"));
+    }
+
+    #[test]
+    fn overlapping_gpu_canvases_share_a_draw_order() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpu_canvas(0., "a"));
+        scene.insert_primitive(gpu_canvas(5., "b"));
+        assert_eq!(batch_labels(&mut scene), ["gpu canvases (2)"]);
+        assert_eq!(scene.gpu_canvases[0].order, scene.gpu_canvases[1].order);
+    }
+
+    #[test]
     fn a_gpu_canvas_clipped_away_is_not_in_the_scene() {
         let mut scene = Scene::default();
         let mut canvas = gpu_canvas(0., "a");
