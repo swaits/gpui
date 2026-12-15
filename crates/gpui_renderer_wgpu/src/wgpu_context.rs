@@ -40,9 +40,8 @@ impl DeviceErrorState {
             let errors = Arc::clone(&errors);
             move |reason, message| {
                 log::error!("wgpu device lost: reason={reason:?}, message={message}");
-                if reason != wgpu::DeviceLostReason::Destroyed {
-                    errors.lost.store(true, Ordering::Relaxed);
-                }
+                // A canvas can destroy the device while renderers still hold it.
+                errors.lost.store(true, Ordering::Relaxed);
             }
         });
         device.on_uncaptured_error(Arc::new({
@@ -201,7 +200,7 @@ impl WgpuContext {
     }
 
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
-    fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+    pub(super) fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         let instance = Self::instance(None);
         let device_id_filter = Self::device_id_filter();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
