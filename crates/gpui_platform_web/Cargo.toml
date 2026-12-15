@@ -14,6 +14,9 @@ workspace = true
 
 [features]
 default = ["multithreaded"]
+bench-support = ["gpui_renderer_wgpu/bench-support"]
+headless-renderer = ["gpui_renderer_wgpu/headless-renderer"]
+renderer-test-support = ["gpui_renderer_wgpu/test-support"]
 multithreaded = ["dep:wasm_thread", "gpui_scheduler/wasm-threads"]
 
 [lib]
