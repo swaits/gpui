@@ -109,6 +109,13 @@ jobs:
       - *install_nextest
       - *test_packages
       - *workspace_tests
+      - name: Run Metal canvas tests
+        if: runner.os == 'macOS'
+        env:
+          GPUI_LEAK_DETECTION: *leak_detection
+        run: |
+          cargo nextest run --locked -p gpui_renderer_metal --features wgpu,test-support --lib --no-tests=fail -E 'test(/^metal_canvas::tests::/)'
+          cargo nextest run --locked -p gpui_platform --features wgpu,test-support --test wgpu_canvas --test wgpu_canvas_edges --no-tests=fail
       - *cache_stats
 
   windows_tests:

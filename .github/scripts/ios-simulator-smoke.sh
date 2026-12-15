@@ -93,3 +93,7 @@ export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn $device"
 cargo test --locked -p gpui_platform_ios --target "$target" --lib --test text_input \
     --no-fail-fast | tee "$diagnostics/tests.log"
 grep -Fxq 'UIKit text input native protocol smoke test passed' "$diagnostics/tests.log"
+
+cargo test --locked -p gpui_renderer_metal --target "$target" --features wgpu,test-support \
+    --lib metal_canvas::tests:: | tee "$diagnostics/metal.log"
+grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$diagnostics/metal.log"
