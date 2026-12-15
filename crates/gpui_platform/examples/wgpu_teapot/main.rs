@@ -26,19 +26,22 @@ const SCROLL_STEP: f32 = 60.;
 /// The value GPUI carries while the teapot is dragged.
 struct OrbitDrag;
 
+/// Made on the first frame, and again only if GPUI's device changes.
+type CachedRenderer = Rc<RefCell<Option<(wgpu::Device, TeapotRenderer)>>>;
+
 #[derive(Default)]
 struct TeapotView {
     orbit: Orbit,
     /// Where the pointer was when the orbit last followed it.
     pointer: Point<Pixels>,
-    /// Made on the first frame, and again only if GPUI's device changes.
-    renderer: Rc<RefCell<Option<(wgpu::Device, TeapotRenderer)>>>,
 }
 
 impl TeapotView {
     /// The canvas. Painting only reads the orbit, so repainting never moves the view.
-    fn canvas(&self) -> impl IntoElement {
-        let renderer = self.renderer.clone();
+    fn canvas(&self, window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
+        // Keyed like the canvas target, so each place showing this view has its own.
+        let renderer = window.use_keyed_state("renderer", cx, |_, _| CachedRenderer::default());
+        let renderer = renderer.read(cx).clone();
         let orbit = self.orbit;
         wgpu_canvas("canvas", move |frame| {
             let mut cached = renderer.borrow_mut();
@@ -98,7 +101,7 @@ impl TeapotView {
 }
 
 impl Render for TeapotView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -134,7 +137,7 @@ impl Render for TeapotView {
                         this.orbit.zoom_by(scrolled / SCROLL_STEP);
                         cx.notify();
                     }))
-                    .child(self.canvas()),
+                    .child(self.canvas(window, cx)),
             )
     }
 }
