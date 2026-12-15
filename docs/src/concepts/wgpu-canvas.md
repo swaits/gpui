@@ -43,9 +43,14 @@ fn draw(frame: &mut WgpuCanvasFrame, pipeline: &wgpu::RenderPipeline) {
 }
 ```
 
+Pass `Some(&group)` to `set_bind_group` and `Some(buffer.slice(..))` to
+`set_vertex_buffer`. The pass also supports viewports, scissor rectangles,
+stencil references, blend constants and render bundles.
+
 Use `Default::default()` to clear to transparent black. To draw over previous
 contents, set `load` to `wgpu::LoadOp::Load`. To reuse the entire previous
-frame, skip the pass when `frame.new_target()` is false.
+frame, skip the pass when your inputs are unchanged and `frame.new_target()`
+is false. Returning early inside the pass still runs its load and store operations.
 
 Build the color pipeline with `CANVAS_FORMAT`. For an opaque canvas, clear
 with alpha 1 and write alpha 1. For transparency, supply straight alpha.
@@ -68,10 +73,14 @@ paint with `frame.device()` and rebuild them if the device changes. GPUI
 shares this device with other drawing code. Leave its error handlers in
 place and close any error scopes you open before returning from paint.
 
-GPUI submits a window's canvas passes together. Queue writes run before the
-passes in that submission. If two canvases write different uniforms to the
-same buffer range, both can see the last write. Give each canvas a separate
+GPUI submits a window's canvas passes together. Uploads through `frame.queue()`
+run before those passes. If two canvases write different uniforms to the same
+buffer range, both can see the last write. Give each canvas a separate
 buffer or use distinct offsets.
+
+A validation error can invalidate every canvas in the submission. On native
+backends GPUI discards rejected targets, so `frame.new_target()` is true
+on the next paint. Browser WebGPU reports errors asynchronously.
 
 For a library that needs a writable texture or a concrete `wgpu::RenderPass`,
 render to your own texture on `frame.device()`. Submit that work to

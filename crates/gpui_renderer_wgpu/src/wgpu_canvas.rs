@@ -1,14 +1,3 @@
-//! `wgpu_canvas`: an element drawn with ordinary wgpu on a GPUI-managed device.
-//!
-//! ```ignore
-//! wgpu_canvas("terrain", move |frame| map.draw(frame)).size_full()
-//! ```
-//!
-//! Each frame GPUI hands the closure a [`WgpuCanvasFrame`]. Its render passes run before
-//! GPUI composites the result, clipped, layered and faded like any other content.
-//! The target (and the depth-stencil texture, if requested) is kept while the element
-//! is painted with the same id and size, and freed when it is not painted.
-
 use gpui::{
     App, Bounds, DevicePixels, Element, ElementId, GlobalElementId, GpuCanvas, InspectorElementId,
     LayoutId, Pixels, Refineable as _, Size, Style, StyleRefinement, Styled, Window,
@@ -16,8 +5,8 @@ use gpui::{
 use gpui_util::collections::FxHashMap;
 use std::{any::Any, cell::RefCell, rc::Rc};
 
-/// The format of every canvas target. Values written are shown as written: GPUI composites
-/// in display-encoded (non-sRGB) colour. Supply straight alpha, e.g. (1, 0, 0, 0.5) for half-red.
+/// Canvas color format. Supply display-encoded color with straight alpha,
+/// e.g. (1, 0, 0, 0.5) for half-transparent red.
 pub const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// The format of [`WgpuCanvasFrame::depth_stencil`].
 pub const CANVAS_DEPTH_STENCIL_FORMAT: wgpu::TextureFormat =
@@ -229,7 +218,26 @@ impl<'a> WgpuCanvasFrame<'a> {
     }
 }
 
-/// An element drawn by `paint` with wgpu; see the module docs. `id` must be unique in its parent.
+/// Draw with wgpu inside a GPUI layout. Give each canvas a stable ID unique in its parent.
+///
+/// GPUI runs `paint` before compositing the result with the element's clip, corners and
+/// opacity. The color target and optional depth buffer persist while the canvas stays
+/// visible at the same size on the same device. Use [`WgpuCanvasFrame::new_target`] to
+/// check whether a static image needs to be drawn again.
+///
+/// ```
+/// # use gpui::prelude::*;
+/// # use gpui_renderer_wgpu::{wgpu, wgpu_canvas, WgpuCanvasPassDescriptor};
+/// let canvas = wgpu_canvas("background", |frame| {
+///     if frame.new_target() {
+///         let pass = WgpuCanvasPassDescriptor {
+///             load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+///             ..Default::default()
+///         };
+///         frame.render_pass(pass, |_| {});
+///     }
+/// }).size_full();
+/// ```
 pub fn wgpu_canvas(
     id: impl Into<ElementId>,
     paint: impl FnMut(&mut WgpuCanvasFrame) + 'static,
