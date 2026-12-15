@@ -22,14 +22,14 @@ image = ["gpui/image"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
 # page. Off, gpui_platform_web builds on stable.
 multithreaded = ["gpui_platform_web/multithreaded"]
-bench-support = ["gpui/bench-support", "gpui_platform_macos/bench-support", "gpui_platform_windows/bench-support", "gpui_renderer_wgpu/bench-support", "headless-renderer", "text-system"]
+bench-support = ["gpui/bench-support", "gpui_platform_macos/bench-support", "gpui_platform_windows/bench-support", "gpui_platform_linux/bench-support", "gpui_platform_web/bench-support", "gpui_renderer_wgpu?/bench-support", "headless-renderer", "text-system"]
 font-kit = ["gpui_platform_macos/font-kit"]
 # `current_headless_renderer`: the platform's renderer, drawing into an offscreen texture.
-headless-renderer = ["gpui/headless-renderer", "gpui_platform_macos/headless-renderer", "gpui_platform_windows/headless-renderer", "gpui_renderer_wgpu/headless-renderer"]
+headless-renderer = ["gpui/headless-renderer", "gpui_platform_macos/headless-renderer", "gpui_platform_windows/headless-renderer", "gpui_platform_linux/headless-renderer", "gpui_platform_web/headless-renderer", "gpui_renderer_wgpu?/headless-renderer"]
 inspector = ["gpui/inspector"]
 # `current_text_system`: the platform's real text system, built without a `Platform`.
-text-system = ["font-kit", "gpui_renderer_wgpu"]
-test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_renderer_wgpu/test-support", "headless-renderer", "text-system"]
+text-system = ["font-kit", "gpui_platform_linux/text-system"]
+test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_platform_windows/test-support", "gpui_platform_linux/renderer-test-support", "gpui_platform_web/renderer-test-support", "gpui_renderer_wgpu?/test-support", "headless-renderer", "text-system"]
 runtime_shaders = ["gpui_platform_macos/runtime_shaders", "gpui_platform_ios/runtime_shaders"]
 # Expose the canvas and the exact wgpu version it uses.
 wgpu = ["gpui_renderer_wgpu", "gpui_platform_macos/wgpu", "gpui_platform_ios/wgpu", "gpui_platform_windows/wgpu"]

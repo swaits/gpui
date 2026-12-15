@@ -18,6 +18,11 @@ doctest = false
 [features]
 default = ["wayland", "x11"]
 test-support = ["gpui/test-support"]
+bench-support = ["dep:gpui_renderer_wgpu", "gpui_renderer_wgpu?/bench-support"]
+headless-renderer = ["dep:gpui_renderer_wgpu", "gpui_renderer_wgpu?/headless-renderer"]
+renderer-test-support = ["dep:gpui_renderer_wgpu", "gpui_renderer_wgpu?/test-support"]
+text-system = ["dep:gpui_renderer_wgpu"]
+gpui_renderer_wgpu = ["gpui_renderer_wgpu/font-kit"]
 wayland = [
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
@@ -59,7 +64,7 @@ bytemuck.workspace = true
 futures.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
-gpui_renderer_wgpu = { workspace = true, optional = true, features = ["font-kit"] }
+gpui_renderer_wgpu = { workspace = true, optional = true }
 http_client.workspace = true
 libc.workspace = true
 log.workspace = true
