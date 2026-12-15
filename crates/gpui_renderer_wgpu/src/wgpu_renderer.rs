@@ -1233,6 +1233,8 @@ impl WgpuRenderer {
             core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None)
         {
             log::error!("{error:#}");
+            self.device_errors
+                .check_device_after_frame_error(&core.resources.device);
             self.needs_redraw |= self.device_errors.device_lost();
             return false;
         }
@@ -2805,6 +2807,9 @@ impl WgpuHeadlessRenderer {
             }
         }
         if result.is_err() {
+            self.context
+                .errors()
+                .check_device_after_frame_error(&self.context.device);
             // Report the device diagnostic with this frame, before the next retry.
             self.check_gpu_errors()?;
         }
@@ -3479,6 +3484,7 @@ mod tests {
                 assert_eq!(rgb(&image, 4, 4), [0, 255, 0]);
                 assert_eq!(rgb(&image, 12, 4), [0, 255, 0]);
                 assert!(rejected.is_err());
+                assert!(!renderer.context.device_lost());
                 renderer.render_scene(&Scene::default(), size)?;
             }
 
@@ -3492,6 +3498,23 @@ mod tests {
             }));
             assert!(unwind.is_err());
             assert!(renderer.core.canvases.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn replacing_the_lost_callback_still_signals_shared_loss() -> anyhow::Result<()> {
+            let (context, format) = WgpuContext::create_headless()?;
+            let other = WgpuHeadlessRenderer::from_context(context.clone(), format);
+            let mut renderer = WgpuHeadlessRenderer::from_context(context, format);
+            let destroy = wgpu_canvas("canvas", |frame| {
+                frame.device.set_device_lost_callback(|_, _| {});
+                frame.device.destroy();
+            })
+            .into_element()
+            .paint_callback();
+            let frame = scene([canvas("a", bounds(0., 0., 8.), &destroy).into()]);
+            assert!(renderer.render_scene(&frame, device_size(8, 8)).is_err());
+            assert!(other.context.device_lost());
             Ok(())
         }
 
