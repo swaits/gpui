@@ -210,6 +210,56 @@ fn framing_keeps_the_whole_teapot_on_screen_at_any_aspect() {
     }
 }
 
+#[test]
+fn scene_uniform_matches_previous_serialization() {
+    use crate::renderer::TeapotRenderer;
+    use gpui_platform::wgpu::TextureFormat;
+
+    fn previous_bytes(f: &Framing, orbit: &Orbit, size: [u32; 2], encode: f32) -> Vec<u8> {
+        let camera = f.camera(orbit, size[0], size[1]);
+        let back = mesh::normalize(std::array::from_fn(|k| camera.eye[k] - f.center[k]));
+        let right = mesh::normalize(mesh::cross([0.0, 1.0, 0.0], back));
+        let toward = |r: f32, u: f32, b: f32| {
+            std::array::from_fn::<_, 3, _>(|k| r * right[k] + b * back[k] + [0.0, u, 0.0][k])
+        };
+        let key = toward(-0.55, 0.85, 0.55);
+        let rim = toward(0.7, 0.35, -0.6);
+        let values: Vec<f32> = camera
+            .view_proj
+            .iter()
+            .flatten()
+            .copied()
+            .chain([camera.eye[0], camera.eye[1], camera.eye[2], encode])
+            .chain([key[0], key[1], key[2], 0.0])
+            .chain([rim[0], rim[1], rim[2], 0.0])
+            .chain([f.center[0] * 0.5, f.center[2], 2.4, 1.75])
+            .chain([f.radius * 1.5, f.height, 0.0, 0.0])
+            .collect();
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    let framing = Framing::of(&mesh::teapot(SEGMENTS));
+    for (format, encode) in [
+        (TextureFormat::Rgba8Unorm, 1.0),
+        (TextureFormat::Rgba8UnormSrgb, 0.0),
+    ] {
+        for size in [[1, 1], [390, 844], [1920, 1080], [5000, 3]] {
+            for yaw in [0.0, 1.0, 2.5, 4.0, 5.5] {
+                for pitch in [Orbit::MIN_PITCH, 0.4, Orbit::MAX_PITCH] {
+                    for zoom in [Orbit::MIN_ZOOM, 1.0, Orbit::MAX_ZOOM] {
+                        let orbit = Orbit { yaw, pitch, zoom };
+                        assert_eq!(
+                            TeapotRenderer::scene_bytes(&framing, format, &orbit, size).as_slice(),
+                            previous_bytes(&framing, &orbit, size, encode),
+                            "{format:?} {size:?} {orbit:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------- the view, driven by GPUI input events ----------
 
 /// `cargo test ... --features wgpu,test-support`. The test window has no GPU, so these

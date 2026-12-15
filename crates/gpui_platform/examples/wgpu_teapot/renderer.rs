@@ -343,11 +343,15 @@ impl TeapotRenderer {
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
             self.targets = Some(self.make_targets(device, size));
         }
-        queue.write_buffer(&self.uniforms, 0, &self.scene_bytes(orbit, size));
+        queue.write_buffer(
+            &self.uniforms,
+            0,
+            &Self::scene_bytes(&self.framing, self.format, orbit, size),
+        );
         let targets = self.targets.as_ref().expect("made above");
-        let (view, resolve_target) = match &targets.color {
-            Some(msaa) => (msaa, Some(target)),
-            None => (target, None),
+        let (view, resolve_target, store) = match &targets.color {
+            Some(msaa) => (msaa, Some(target), wgpu::StoreOp::Discard),
+            None => (target, None, wgpu::StoreOp::Store),
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("teapot"),
@@ -357,14 +361,20 @@ impl TeapotRenderer {
                 resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
+                    store,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &targets.depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
+                    store: if resolve_target.is_some()
+                        && self.options.depth_usage == wgpu::TextureUsages::RENDER_ATTACHMENT
+                    {
+                        wgpu::StoreOp::Discard
+                    } else {
+                        wgpu::StoreOp::Store
+                    },
                 }),
                 stencil_ops: None,
             }),
@@ -418,9 +428,13 @@ impl TeapotRenderer {
     }
 
     /// The `Scene` uniform block for one frame, laid out as in the shader.
-    fn scene_bytes(&self, orbit: &Orbit, size: [u32; 2]) -> Vec<u8> {
-        let camera = self.framing.camera(orbit, size[0], size[1]);
-        let f = &self.framing;
+    pub(super) fn scene_bytes(
+        f: &Framing,
+        format: wgpu::TextureFormat,
+        orbit: &Orbit,
+        size: [u32; 2],
+    ) -> [u8; SCENE_BYTES] {
+        let camera = f.camera(orbit, size[0], size[1]);
         // Lights follow the camera, so every view is lit like a studio shot:
         // the key from the upper left front, the rim from behind on the right.
         let back = mesh::normalize(sub(camera.eye, f.center));
@@ -430,24 +444,25 @@ impl TeapotRenderer {
         };
         let key = toward(-0.55, 0.85, 0.55);
         let rim = toward(0.7, 0.35, -0.6);
-        let encode = if self.format.remove_srgb_suffix() != self.format {
+        let encode = if format.remove_srgb_suffix() != format {
             0.0
         } else {
             1.0
         };
         // The shadow sits under the body, stretched along the spout and handle.
         let floor = [f.center[0] * 0.5, f.center[2], 2.4, 1.75];
-        let values: Vec<f32> = camera
-            .view_proj
-            .iter()
-            .flatten()
-            .copied()
-            .chain([camera.eye[0], camera.eye[1], camera.eye[2], encode])
-            .chain([key[0], key[1], key[2], 0.0])
-            .chain([rim[0], rim[1], rim[2], 0.0])
-            .chain(floor)
-            .chain([f.radius * 1.5, f.height, 0.0, 0.0])
-            .collect();
-        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        let vectors: [[f32; 4]; (SCENE_BYTES - 64) / 16] = [
+            [camera.eye[0], camera.eye[1], camera.eye[2], encode],
+            [key[0], key[1], key[2], 0.0],
+            [rim[0], rim[1], rim[2], 0.0],
+            floor,
+            [f.radius * 1.5, f.height, 0.0, 0.0],
+        ];
+        let mut bytes = [0; SCENE_BYTES];
+        let values = camera.view_proj.into_iter().chain(vectors).flatten();
+        for (word, value) in bytes.chunks_exact_mut(4).zip(values) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
     }
 }
