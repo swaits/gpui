@@ -67,7 +67,7 @@ fn pipeline(
 
 /// Each pixel is its own position: x, y, then the parity of their sum.
 fn coordinates(frame: &mut WgpuCanvasFrame) {
-    let pipeline = pipeline(frame.device, None);
+    let pipeline = pipeline(frame.device(), None);
     frame.render_pass(Default::default(), |pass| {
         pass.set_pipeline(&pipeline);
         pass.draw(0..3, 2..3);
@@ -107,7 +107,7 @@ fn stenciled(
         },
         bias: Default::default(),
     };
-    let pipeline = pipeline(frame.device, Some(state));
+    let pipeline = pipeline(frame.device(), Some(state));
     let store = StoreOp::Store;
     let desc = WgpuCanvasPassDescriptor {
         load: LoadOp::Clear(Color::GREEN),
@@ -130,7 +130,7 @@ fn stenciled(
 
 /// Near red over the left half, setting stencil 1; then far white, depth-tested, stencil 0.
 fn mark(frame: &mut WgpuCanvasFrame) {
-    let (width, height) = (frame.size.width.0 as u32, frame.size.height.0 as u32);
+    let (width, height) = (frame.size().width.0 as u32, frame.size().height.0 as u32);
     let set = (Test::Always, Stencil::Replace);
     stenciled(frame, set, LoadOp::Clear(0), |pass| {
         pass.set_scissor_rect(0, 0, width / 2, height);

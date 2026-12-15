@@ -17,7 +17,7 @@ Give each canvas a stable ID within its parent. A canvas fills the space you
 give it through layout. For pointer input, attach a listener to an enclosing
 `div`, update the view state there and call `cx.notify()`. Use the canvas
 bounds to convert window coordinates to local coordinates. GPUI measures
-layout in logical pixels. The texture dimensions in `frame.size` are physical
+layout in logical pixels. The texture dimensions in `frame.size()` are physical
 pixels.
 
 ## Draw one frame {#draw-one-frame}
@@ -45,7 +45,7 @@ fn draw(frame: &mut WgpuCanvasFrame, pipeline: &wgpu::RenderPipeline) {
 
 Use `Default::default()` to clear to transparent black. To draw over previous
 contents, set `load` to `wgpu::LoadOp::Load`. To reuse the entire previous
-frame, skip the pass when `frame.new_target` is false.
+frame, skip the pass when `frame.new_target()` is false.
 
 Build the color pipeline with `CANVAS_FORMAT`. For an opaque canvas, clear
 with alpha 1 and write alpha 1. For transparency, supply straight alpha.
@@ -64,7 +64,7 @@ discards the samples. In this mode `load` applies to the multisampled view.
 ## Keep state across frames {#keep-state-across-frames}
 
 Keep shaders, pipelines and static geometry on the view. Build them on first
-paint with `frame.device` and rebuild them if the device changes. GPUI
+paint with `frame.device()` and rebuild them if the device changes. GPUI
 shares this device with other drawing code. Leave its error handlers in
 place and close any error scopes you open before returning from paint.
 
@@ -74,12 +74,12 @@ same buffer range, both can see the last write. Give each canvas a separate
 buffer or use distinct offsets.
 
 For a library that needs a writable texture or a concrete `wgpu::RenderPass`,
-render to your own texture on `frame.device`. Submit that work to
-`frame.queue` before returning from paint and sample the texture in the
+render to your own texture on `frame.device()`. Submit that work to
+`frame.queue()` before returning from paint and sample the texture in the
 canvas pass. This keeps the image on the GPU but adds a pass.
 
-When `frame.new_target` is true, recreate any resources that depend on the
-target size. Use the actual `frame.size` for aspect ratio and viewport
+When `frame.new_target()` is true, recreate any resources that depend on the
+target size. Use the actual `frame.size()` for aspect ratio and viewport
 calculations. Keep the frame references inside the callback.
 
 A cached view can paint again without rebuilding its element tree. Advance

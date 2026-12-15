@@ -308,14 +308,14 @@ impl TeapotRenderer {
 
     /// Draws `orbit`, unless the canvas target already shows it.
     pub(crate) fn render(&mut self, frame: &mut WgpuCanvasFrame, orbit: &Orbit) {
-        let size = [frame.size.width.0 as u32, frame.size.height.0 as u32];
+        let size = [frame.size().width.0 as u32, frame.size().height.0 as u32];
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
-            self.targets = Some(Self::make_targets(frame.device, size));
-        } else if !frame.new_target && self.drawn == Some(*orbit) {
+            self.targets = Some(Self::make_targets(frame.device(), size));
+        } else if !frame.new_target() && self.drawn == Some(*orbit) {
             return; // GPUI kept the resolved image; a failed frame gives a new target.
         }
         self.drawn = Some(*orbit);
-        frame.queue.write_buffer(
+        frame.queue().write_buffer(
             &self.uniforms,
             0,
             &Self::scene_bytes(&self.framing, CANVAS_FORMAT, orbit, size),

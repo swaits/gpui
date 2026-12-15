@@ -508,7 +508,7 @@ mod tests {
                 div().size_full().bg(rgb(0)).child(
                     gpui_renderer_wgpu::wgpu_canvas("canvas", move |frame| {
                         let Some(color) = color.get() else {
-                            frame.device.destroy();
+                            frame.device().destroy();
                             return;
                         };
                         frame.render_pass(

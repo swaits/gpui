@@ -17,9 +17,9 @@ impl Render for Triangle {
             let mut cached = pipeline.borrow_mut();
             if cached
                 .as_ref()
-                .is_none_or(|(device, _)| device != frame.device)
+                .is_none_or(|(device, _)| device != frame.device())
             {
-                *cached = Some((frame.device.clone(), create_pipeline(frame.device)));
+                *cached = Some((frame.device().clone(), create_pipeline(frame.device())));
             }
             if let Some((_, pipeline)) = cached.as_ref() {
                 draw(frame, pipeline);

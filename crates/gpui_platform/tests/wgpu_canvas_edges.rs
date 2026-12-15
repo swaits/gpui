@@ -131,8 +131,8 @@ fn cached_and_deferred_canvases_replay() -> Result<()> {
 #[test]
 fn oversized_thin_canvases_fit_the_device_and_draw() -> Result<()> {
     let probe = Probe::new(|frame| {
-        let longest = frame.size.width.0.max(frame.size.height.0) as u32;
-        let fits = longest <= frame.device.limits().max_texture_dimension_2d;
+        let longest = frame.size().width.0.max(frame.size().height.0) as u32;
+        let fits = longest <= frame.device().limits().max_texture_dimension_2d;
         clear(frame, if fits { Color::GREEN } else { Color::RED });
     });
     let mut harness = Harness::open(1., move |_| {

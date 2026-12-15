@@ -49,9 +49,9 @@ impl Probe {
         let probe = self.clone();
         let canvas = wgpu_canvas(id, move |frame| {
             let (calls, new) = probe.counts();
-            let size = (frame.size.width.0 as u32, frame.size.height.0 as u32);
-            let new = new + u32::from(frame.new_target);
-            probe.seen.set((calls + 1, new, size, frame.scale_factor));
+            let size = (frame.size().width.0 as u32, frame.size().height.0 as u32);
+            let new = new + u32::from(frame.new_target());
+            probe.seen.set((calls + 1, new, size, frame.scale_factor()));
             probe.paint.get()(frame);
         });
         canvas.size_full()
