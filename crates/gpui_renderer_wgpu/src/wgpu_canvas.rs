@@ -4,12 +4,10 @@
 //! wgpu_canvas("terrain", move |frame| map.draw(frame)).size_full()
 //! ```
 //!
-//! Each frame GPUI hands the closure a [`WgpuCanvasFrame`]: the device, queue and command
-//! encoder of the frame it is rendering, and a target texture the size of the element in
-//! physical pixels. Commands recorded on `frame.encoder` run before GPUI's own pass, without a CPU
-//! round trip. GPUI then draws the target where the element is, clipped, layered and faded
-//! like any other content. The target (and the depth-stencil texture, if asked for) is kept
-//! while the element is painted with the same id and size, and freed when it is not painted.
+//! Each frame GPUI hands the closure a [`WgpuCanvasFrame`]. Its render passes run before
+//! GPUI composites the result, clipped, layered and faded like any other content.
+//! The target (and the depth-stencil texture, if requested) is kept while the element
+//! is painted with the same id and size, and freed when it is not painted.
 
 use gpui::{
     App, Bounds, DevicePixels, Element, ElementId, GlobalElementId, GpuCanvas, InspectorElementId,
@@ -25,27 +23,143 @@ pub const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub const CANVAS_DEPTH_STENCIL_FORMAT: wgpu::TextureFormat =
     wgpu::TextureFormat::Depth24PlusStencil8;
 
+/// Attachments for a [`WgpuCanvasFrame::render_pass`].
+#[derive(Default)]
+pub struct WgpuCanvasPassDescriptor<'a> {
+    /// Debug label for GPU tooling.
+    pub label: Option<&'a str>,
+    /// Defaults to clearing to transparent black. Use [`wgpu::LoadOp::Load`] to keep existing color.
+    pub load: wgpu::LoadOp<wgpu::Color>,
+    /// Optional multisampled [`CANVAS_FORMAT`] attachment of the canvas size.
+    /// The pass loads from this attachment, resolves into the canvas and discards the samples.
+    pub multisampled: Option<&'a wgpu::TextureView>,
+    /// Must match the color attachment's size and sample count.
+    pub depth_stencil: Option<wgpu::RenderPassDepthStencilAttachment<'a>>,
+}
+
+/// Drawing commands available inside [`WgpuCanvasFrame::render_pass`].
+pub trait WgpuCanvasPass<'a>: wgpu::util::RenderEncoder<'a> {
+    /// Restrict drawing to a rectangle in physical pixels.
+    fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32);
+    /// Set the reference value for stencil tests.
+    fn set_stencil_reference(&mut self, value: u32);
+    /// Set the viewport in physical pixels and its depth range.
+    fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32);
+}
+
+impl<'a> WgpuCanvasPass<'a> for wgpu::RenderPass<'a> {
+    fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        self.set_scissor_rect(x, y, width, height)
+    }
+
+    fn set_stencil_reference(&mut self, value: u32) {
+        self.set_stencil_reference(value)
+    }
+
+    fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
+        self.set_viewport(x, y, w, h, min_depth, max_depth)
+    }
+}
+
 /// One frame of a [`wgpu_canvas`]. Valid only during the paint closure.
+///
+/// GPUI owns the target and command encoder for the entire frame.
+///
+/// ```compile_fail,E0616
+/// # use gpui_renderer_wgpu::WgpuCanvasFrame;
+/// # fn paint(frame: &mut WgpuCanvasFrame) {
+/// let _ = frame.target;
+/// # }
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use gpui_renderer_wgpu::WgpuCanvasFrame;
+/// # fn paint(frame: &mut WgpuCanvasFrame) {
+/// let _ = frame.encoder;
+/// # }
+/// ```
 pub struct WgpuCanvasFrame<'a> {
     /// The wgpu device for this canvas. Rebuild cached resources if it changes.
     pub device: &'a wgpu::Device,
-    /// The canvas queue. Prefer `encoder` for drawing; use the queue for buffer and texture writes.
+    /// Use this queue for uploads and submit any offscreen work before returning from paint.
     pub queue: &'a wgpu::Queue,
-    /// The frame's encoder; GPUI submits it, before its own pass reads `target`.
-    pub encoder: &'a mut wgpu::CommandEncoder,
-    /// The element's texture ([`CANVAS_FORMAT`]), `size` physical pixels.
-    pub target: &'a wgpu::TextureView,
+    encoder: &'a mut wgpu::CommandEncoder,
+    target: &'a wgpu::TextureView,
     /// Actual target size in physical pixels. Use this for the viewport and aspect ratio.
     pub size: Size<DevicePixels>,
     /// Physical pixels per logical pixel.
     pub scale_factor: f32,
-    /// True when `target` was just (re)allocated: its contents are cleared, not last frame's.
+    /// True when the canvas target was just allocated and has no previous contents.
     pub new_target: bool,
     depth_stencil: &'a mut Option<wgpu::TextureView>,
 }
 
 impl WgpuCanvasFrame<'_> {
-    /// A [`CANVAS_DEPTH_STENCIL_FORMAT`] texture the size of `target`, kept with it.
+    /// Record a pass into the canvas. GPUI ends it when `draw` returns.
+    /// Skip recording to reuse the previous contents when `new_target` is false.
+    ///
+    /// ```
+    /// # use gpui_renderer_wgpu::{WgpuCanvasFrame, wgpu};
+    /// # fn paint(frame: &mut WgpuCanvasFrame, pipeline: &wgpu::RenderPipeline) {
+    /// frame.render_pass(Default::default(), |pass| {
+    ///     pass.set_pipeline(pipeline);
+    ///     pass.draw(0..3, 0..1);
+    /// });
+    /// # }
+    /// ```
+    ///
+    /// The pass cannot outlive the callback or be detached from its encoder.
+    ///
+    /// ```compile_fail
+    /// # use gpui_renderer_wgpu::WgpuCanvasFrame;
+    /// # fn paint(frame: &mut WgpuCanvasFrame) {
+    /// let escaped = frame.render_pass(Default::default(), |pass| pass);
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// # use gpui_renderer_wgpu::WgpuCanvasFrame;
+    /// # fn paint(frame: &mut WgpuCanvasFrame) {
+    /// frame.render_pass(Default::default(), |pass| pass.forget_lifetime());
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # use gpui_renderer_wgpu::{WgpuCanvasFrame, wgpu};
+    /// # fn paint(frame: &mut WgpuCanvasFrame, spare: wgpu::RenderPass<'static>) {
+    /// frame.render_pass(Default::default(), |pass| {
+    ///     std::mem::replace(pass, spare).forget_lifetime()
+    /// });
+    /// # }
+    /// ```
+    #[inline]
+    pub fn render_pass<R>(
+        &mut self,
+        desc: WgpuCanvasPassDescriptor<'_>,
+        draw: impl FnOnce(&mut dyn WgpuCanvasPass<'_>) -> R,
+    ) -> R {
+        let (view, resolve_target, store) = match desc.multisampled {
+            Some(msaa) => (msaa, Some(self.target), wgpu::StoreOp::Discard),
+            None => (self.target, None, wgpu::StoreOp::Store),
+        };
+        let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: desc.label,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: desc.load,
+                    store,
+                },
+            })],
+            depth_stencil_attachment: desc.depth_stencil,
+            ..Default::default()
+        });
+        draw(&mut pass)
+    }
+
+    /// A [`CANVAS_DEPTH_STENCIL_FORMAT`] texture the size of the canvas, kept with it.
     pub fn depth_stencil(&mut self) -> wgpu::TextureView {
         let (device, size) = (self.device, self.size);
         self.depth_stencil

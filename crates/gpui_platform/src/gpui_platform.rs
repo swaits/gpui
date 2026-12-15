@@ -4,7 +4,8 @@
 pub use gpui::Platform;
 #[cfg(feature = "wgpu")]
 pub use gpui_renderer_wgpu::{
-    CANVAS_DEPTH_STENCIL_FORMAT, CANVAS_FORMAT, WgpuCanvas, WgpuCanvasFrame, wgpu, wgpu_canvas,
+    CANVAS_DEPTH_STENCIL_FORMAT, CANVAS_FORMAT, WgpuCanvas, WgpuCanvasFrame, WgpuCanvasPass,
+    WgpuCanvasPassDescriptor, wgpu, wgpu_canvas,
 };
 
 #[cfg(target_family = "wasm")]

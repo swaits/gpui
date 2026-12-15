@@ -470,7 +470,7 @@ mod tests {
         InteractiveElement as _, IntoElement, NoopTextSystem, ParentElement as _, Render,
         Styled as _, Window, div, px, rgb, size,
     };
-    use gpui_renderer_wgpu::{WgpuCanvas, wgpu_canvas};
+    use gpui_renderer_wgpu::{WgpuCanvas, WgpuCanvasPassDescriptor, wgpu_canvas};
     use std::{cell::Cell, cell::RefCell, rc::Rc};
 
     const BLUE: [u8; 4] = [0, 0, 255, 255];
@@ -486,20 +486,11 @@ mod tests {
                 .borrow_mut()
                 .push((frame.size.width.0, frame.new_target));
             let [r, g, b, a] = color.get().map(|c| f64::from(c) / 255.0);
-            frame
-                .encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: frame.target,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
+            let desc = WgpuCanvasPassDescriptor {
+                load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                ..Default::default()
+            };
+            frame.render_pass(desc, |_| {});
         })
     }
 
@@ -579,7 +570,7 @@ mod tests {
         #[derive(Clone, Copy)]
         enum Failure {
             DestroyDevice,
-            DestroyTarget,
+            DestroyDepth,
             Panic,
         }
         let failure = Rc::new(Cell::new(None));
@@ -590,7 +581,19 @@ mod tests {
                 None => canvas("map", &Rc::new(Cell::new(WHITE)), &recorded),
                 Some(failure) => wgpu_canvas("map", move |frame| match failure {
                     Failure::DestroyDevice => frame.device.destroy(),
-                    Failure::DestroyTarget => frame.target.texture().destroy(),
+                    Failure::DestroyDepth => {
+                        let depth = frame.depth_stencil();
+                        let desc = WgpuCanvasPassDescriptor {
+                            depth_stencil: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: &depth,
+                                depth_ops: Some(wgpu::Operations::default()),
+                                stencil_ops: None,
+                            }),
+                            ..Default::default()
+                        };
+                        frame.render_pass(desc, |_| {});
+                        depth.texture().destroy();
+                    }
                     Failure::Panic => panic!("canvas callback failed"),
                 }),
             };
@@ -599,7 +602,7 @@ mod tests {
         assert_eq!(pixel(&frame(&mut cx, window), 20, 20), WHITE);
         for cause in [
             Failure::DestroyDevice,
-            Failure::DestroyTarget,
+            Failure::DestroyDepth,
             Failure::Panic,
         ] {
             failure.set(Some(cause));

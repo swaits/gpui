@@ -11,7 +11,8 @@ use gpui::{
     rgb, size,
 };
 use gpui_platform::{
-    CANVAS_DEPTH_STENCIL_FORMAT, CANVAS_FORMAT, WgpuCanvas, WgpuCanvasFrame, wgpu, wgpu_canvas,
+    CANVAS_DEPTH_STENCIL_FORMAT, CANVAS_FORMAT, WgpuCanvas, WgpuCanvasFrame,
+    WgpuCanvasPassDescriptor, wgpu, wgpu_canvas,
 };
 use wgpu::{Color, CompareFunction as Test, LoadOp, StencilOperation as Stencil, StoreOp};
 
@@ -150,47 +151,39 @@ fn record(frame: &mut WgpuCanvasFrame, paint: Paint) {
         _ => LoadOp::Clear(0),
     };
     let store = StoreOp::Store;
-    let mut pass = frame
-        .encoder
-        .begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: frame.target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: LoadOp::Clear(color),
+    let desc = WgpuCanvasPassDescriptor {
+        load: LoadOp::Clear(color),
+        depth_stencil: depth
+            .as_ref()
+            .map(|view| wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(wgpu::Operations {
+                    load: LoadOp::Clear(1.0),
                     store,
-                },
-            })],
-            depth_stencil_attachment: depth.as_ref().map(|view| {
-                wgpu::RenderPassDepthStencilAttachment {
-                    view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: LoadOp::Clear(1.0),
-                        store,
-                    }),
-                    stencil_ops: Some(wgpu::Operations {
-                        load: stencil_load,
-                        store,
-                    }),
-                }
+                }),
+                stencil_ops: Some(wgpu::Operations {
+                    load: stencil_load,
+                    store,
+                }),
             }),
-            ..Default::default()
-        });
-    let Some(pipeline) = &pipeline else { return };
-    pass.set_pipeline(pipeline);
-    pass.set_stencil_reference(1);
-    match paint {
-        Paint::Mark => {
-            pass.set_scissor_rect(0, 0, width / 2, height);
-            pass.draw(0..3, 0..1);
-            pass.set_scissor_rect(0, 0, width, height);
-            pass.set_stencil_reference(0);
-            pass.draw(0..3, 1..2);
+        ..Default::default()
+    };
+    frame.render_pass(desc, |pass| {
+        let Some(pipeline) = &pipeline else { return };
+        pass.set_pipeline(pipeline);
+        pass.set_stencil_reference(1);
+        match paint {
+            Paint::Mark => {
+                pass.set_scissor_rect(0, 0, width / 2, height);
+                pass.draw(0..3, 0..1);
+                pass.set_scissor_rect(0, 0, width, height);
+                pass.set_stencil_reference(0);
+                pass.draw(0..3, 1..2);
+            }
+            Paint::UseMark => pass.draw(0..3, 1..2),
+            _ => pass.draw(0..3, 0..1),
         }
-        Paint::UseMark => pass.draw(0..3, 1..2),
-        _ => pass.draw(0..3, 0..1),
-    }
+    });
 }
 
 struct Root(Box<dyn FnMut() -> AnyElement>);
@@ -251,6 +244,38 @@ fn placed(x: f32, y: f32, width: f32, height: f32) -> gpui::Div {
         .top(px(y))
         .w(px(width))
         .h(px(height))
+}
+
+#[test]
+fn a_second_pass_can_load_or_clear_the_first_pass() -> Result<()> {
+    let mut harness = Harness::open(1., || {
+        let canvas = |id: &'static str, load| {
+            wgpu_canvas(id, move |frame| {
+                let red = WgpuCanvasPassDescriptor {
+                    load: LoadOp::Clear(Color::RED),
+                    ..Default::default()
+                };
+                frame.render_pass(red, |_| {});
+                let desc = WgpuCanvasPassDescriptor {
+                    load,
+                    ..Default::default()
+                };
+                frame.render_pass(desc, |_| {});
+            })
+            .size_full()
+        };
+        div()
+            .child(placed(0., 0., 40., 40.).child(canvas("load", LoadOp::Load)))
+            .child(
+                placed(40., 0., 40., 40.)
+                    .child(canvas("clear", WgpuCanvasPassDescriptor::default().load)),
+            )
+            .into_any_element()
+    })?;
+    let image = harness.frame()?;
+    assert_eq!(harness.at(&image, 20., 20.), RED);
+    assert_eq!(harness.at(&image, 60., 20.), BACKGROUND);
+    Ok(())
 }
 
 /// The target is exactly the physical pixels the element covers, drawn 1:1: no resampling,

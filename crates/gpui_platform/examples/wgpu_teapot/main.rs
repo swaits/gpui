@@ -16,7 +16,7 @@ use gpui::{
     App, Bounds, Context, DragMoveEvent, Empty, MouseButton, MouseDownEvent, Pixels, Point, Role,
     ScrollEvent, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
-use gpui_platform::{CANVAS_FORMAT, application, wgpu, wgpu_canvas};
+use gpui_platform::{application, wgpu, wgpu_canvas};
 use renderer::{Orbit, TeapotRenderer};
 use std::{cell::RefCell, rc::Rc};
 
@@ -46,19 +46,11 @@ impl TeapotView {
                 .as_ref()
                 .is_none_or(|(device, _)| device != frame.device)
             {
-                let teapot = TeapotRenderer::new(frame.device, CANVAS_FORMAT);
+                let teapot = TeapotRenderer::new(frame.device);
                 *cached = Some((frame.device.clone(), teapot));
             }
             if let Some((_, teapot)) = cached.as_mut() {
-                let size = [frame.size.width.0 as u32, frame.size.height.0 as u32];
-                teapot.render(
-                    frame.device,
-                    frame.queue,
-                    frame.encoder,
-                    frame.target,
-                    size,
-                    &orbit,
-                );
+                teapot.render(frame, &orbit);
             }
         })
         .size_full()

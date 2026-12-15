@@ -1,7 +1,7 @@
 //! Browser fixture for `wgpu_canvas`, driven by `test_canvas.mjs`, which samples its pixels.
 
 use gpui::{App, Context, IntoElement, Render, Window, WindowOptions, div, prelude::*, px, rgb};
-use gpui_platform::{WebBackendPreference, wgpu, wgpu_canvas};
+use gpui_platform::{WebBackendPreference, WgpuCanvasPassDescriptor, wgpu, wgpu_canvas};
 use std::{cell::OnceCell, rc::Rc};
 use wasm_bindgen::prelude::*;
 
@@ -30,23 +30,15 @@ impl Render for CanvasProbe {
             let scale = frame.scale_factor;
             log::info!("canvas frame {w}x{h} scale={scale} new={new}");
             let pipeline = pipeline.get_or_init(|| create_pipeline(frame.device));
-            let mut pass = frame
-                .encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("canvas_test"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: frame.target,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(clear),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    ..Default::default()
-                });
-            pass.set_pipeline(pipeline);
-            pass.draw(0..4, 0..1);
+            let desc = WgpuCanvasPassDescriptor {
+                label: Some("canvas_test"),
+                load: wgpu::LoadOp::Clear(clear),
+                ..Default::default()
+            };
+            frame.render_pass(desc, |pass| {
+                pass.set_pipeline(pipeline);
+                pass.draw(0..4, 0..1);
+            });
         });
         // The canvas is 100px wider than its clipping parent; the yellow square overlaps it.
         div()
