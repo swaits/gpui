@@ -400,3 +400,50 @@ fn phone_frame_contains_the_lit_teapot_below_the_toolbar() -> anyhow::Result<()>
     assert!(highlights > 0, "missing reflections");
     Ok(())
 }
+
+/// One view in two windows: changes reach both, and unchanged frames neither upload nor draw.
+#[cfg(feature = "test-support")]
+#[test]
+fn only_changed_targets_are_drawn() -> anyhow::Result<()> {
+    use crate::{CachedRenderer, TeapotView};
+    use gpui::{ElementId, Entity, HeadlessAppContext, Window, WindowHandle, prelude::*, px};
+    use std::{rc::Rc, sync::Arc};
+
+    /// Shows the view and gives the test the renderer it uses in this window.
+    struct Root(Entity<TeapotView>, CachedRenderer);
+    impl Render for Root {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            window.with_id(ElementId::View(self.0.entity_id()), |window| {
+                let state = window.use_keyed_state("renderer", cx, |_, _| Rc::default());
+                self.1.clone_from(state.read(cx));
+            });
+            self.0.clone()
+        }
+    }
+    let text = gpui_platform::current_text_system();
+    let renderer = gpui_platform::current_headless_renderer;
+    let cx = &mut HeadlessAppContext::with_platform(text, Arc::new(()), renderer);
+    let view = cx.new(|_| TeapotView::default());
+    let mut open = || {
+        let root = Root(view.clone(), Rc::default());
+        cx.open_window(gpui::size(px(90.), px(120.)), |_, cx| cx.new(|_| root))
+    };
+    let (a, b) = (open()?, open()?);
+    let draw = |cx: &mut HeadlessAppContext, window: WindowHandle<Root>, yaw| {
+        cx.update(|cx| view.update(cx, |view, _| view.orbit.yaw = yaw));
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        cx.capture_screenshot(window.into())
+    };
+    let first = draw(cx, a, 1.)?;
+    assert!(draw(cx, b, 1.)? == first);
+    let still = draw(cx, a, 2.)?;
+    assert!(still != first && draw(cx, b, 2.)? == still);
+    let renderer = a.update(cx, |root, _, _| root.1.clone())?;
+    renderer.borrow().as_ref().unwrap().1.uniforms.destroy();
+    for _ in 0..10_000 {
+        assert!(draw(cx, a, 2.)? == still);
+    }
+    // A changed frame now fails. Its retry must draw too: the failure dropped the target.
+    assert!(draw(cx, a, 3.).is_err() && draw(cx, a, 3.).is_err());
+    Ok(())
+}

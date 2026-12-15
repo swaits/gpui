@@ -173,7 +173,7 @@ struct Targets {
     color: wgpu::TextureView,
 }
 
-/// Draws the teapot scene with 4× MSAA into a wgpu canvas.
+/// Draws the teapot scene with 4× MSAA into one wgpu canvas.
 pub(crate) struct TeapotRenderer {
     framing: Framing,
     background: wgpu::RenderPipeline,
@@ -182,9 +182,11 @@ pub(crate) struct TeapotRenderer {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
-    uniforms: wgpu::Buffer,
+    pub(crate) uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     targets: Option<Targets>,
+    /// The orbit the canvas target shows, at the size of `targets`.
+    drawn: Option<Orbit>,
 }
 
 impl TeapotRenderer {
@@ -300,14 +302,19 @@ impl TeapotRenderer {
             uniforms,
             bind_group,
             targets: None,
+            drawn: None,
         }
     }
 
+    /// Draws `orbit`, unless the canvas target already shows it.
     pub(crate) fn render(&mut self, frame: &mut WgpuCanvasFrame, orbit: &Orbit) {
         let size = [frame.size.width.0 as u32, frame.size.height.0 as u32];
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
             self.targets = Some(Self::make_targets(frame.device, size));
+        } else if !frame.new_target && self.drawn == Some(*orbit) {
+            return; // GPUI kept the resolved image; a failed frame gives a new target.
         }
+        self.drawn = Some(*orbit);
         frame.queue.write_buffer(
             &self.uniforms,
             0,
