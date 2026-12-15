@@ -1486,6 +1486,96 @@ mod tests {
         }
     }
 
+    #[gpui::test(iterations = 32)]
+    fn generated_flat_layers_preserve_visible_paint_order(mut rng: rand::rngs::StdRng) {
+        use rand::Rng as _;
+        let make = |id: usize, kind, x, clip| {
+            let mut bounds = square(x);
+            // Use a small vertical offset as an identity shared by all three primitive kinds.
+            bounds.origin.y = ScaledPixels(id as f32 / 32.);
+            let content_mask = ContentMask {
+                bounds: square(clip),
+            };
+            match kind {
+                0 => Primitive::Quad(Quad {
+                    bounds,
+                    content_mask,
+                    ..quad(x)
+                }),
+                1 => Primitive::GpuCanvas(GpuCanvas {
+                    bounds,
+                    content_mask,
+                    ..gpu_canvas(x, &id.to_string())
+                }),
+                2 => Primitive::NativeView(PaintNativeView {
+                    order: 0,
+                    id: NativeViewId::for_test(id as u64),
+                    hitbox_id: HitboxId(id as u64),
+                    bounds,
+                    content_mask,
+                    background: Hsla::default(),
+                }),
+                _ => unreachable!(),
+            }
+        };
+
+        let layers = [
+            [0, 0, 0, 0, 0, 0, 0],
+            [0, 1, 0, 2, 0, rng.random_range(0..3), 0],
+        ];
+        let mut previous = Scene::default();
+        previous.insert_primitive(quad(-20.));
+        let start = previous.len();
+        let mut expected = vec![(square(4.), square(4.))];
+        for (layer, kinds) in layers.into_iter().enumerate() {
+            previous.push_layer();
+            for (index, kind) in kinds.into_iter().enumerate() {
+                let x = rng.random_range(0..20) as f32;
+                let clip = x + rng.random_range(-12..13) as f32;
+                let primitive = make(1 + layer * 7 + index, kind, x, clip);
+                if (clip - x).abs() < 10. {
+                    expected.push((*primitive.bounds(), primitive.content_mask().bounds));
+                }
+                previous.insert_primitive(primitive);
+            }
+            previous.pop_layer();
+        }
+        previous.finish();
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpu_canvas(4., "prefix"));
+        scene.replay(start..previous.len(), &previous);
+        scene.finish();
+        let mut drawn = Vec::new();
+        macro_rules! append_batch {
+            ($field:ident, $range:expr) => {
+                drawn.extend(
+                    scene.$field[$range]
+                        .iter()
+                        .map(|p| (p.bounds, p.content_mask.bounds)),
+                )
+            };
+        }
+        for batch in scene.batches() {
+            match batch {
+                PrimitiveBatch::Quads(range) => append_batch!(quads, range),
+                PrimitiveBatch::GpuCanvases(range) => append_batch!(gpu_canvases, range),
+                PrimitiveBatch::NativeViews(range) => append_batch!(native_views, range),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(drawn.len(), expected.len());
+        for x in 0..29 {
+            let sample = point(ScaledPixels(x as f32 + 0.5), ScaledPixels(5.));
+            let visible = |(bounds, mask): &&(Bounds<ScaledPixels>, Bounds<ScaledPixels>)| {
+                bounds.contains(&sample) && mask.contains(&sample)
+            };
+            let paint_order: Vec<_> = expected.iter().filter(visible).collect();
+            let draw_order: Vec<_> = drawn.iter().filter(visible).collect();
+            assert_eq!(draw_order, paint_order, "x={x}");
+        }
+    }
+
     #[test]
     fn a_gpu_canvas_is_drawn_between_what_was_painted_before_and_after_it() {
         let mut scene = Scene::default();
