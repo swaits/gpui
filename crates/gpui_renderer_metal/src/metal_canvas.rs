@@ -173,58 +173,6 @@ mod tests {
         MTLTextureUsage,
     };
 
-    #[derive(Default)]
-    struct MetalCanvas {
-        target: Option<(
-            wgpu::Device,
-            Size<DevicePixels>,
-            wgpu::TextureView,
-            MetalTexture,
-        )>,
-    }
-
-    impl MetalCanvas {
-        fn metal_texture(&self) -> Option<&ProtocolObject<dyn MTLTexture>> {
-            self.target.as_ref().map(|(_, _, _, texture)| &**texture)
-        }
-
-        /// Records `paint` against the canvas texture at `size` (physical pixels) and
-        /// submits it to the shared queue. The texture is allocated, and cleared, once
-        /// per size.
-        fn render(
-            &mut self,
-            gpu: &MetalCanvasDevice,
-            size: Size<DevicePixels>,
-            paint: impl FnOnce(
-                &wgpu::Device,
-                &wgpu::Queue,
-                &mut wgpu::CommandEncoder,
-                &wgpu::TextureView,
-                Size<DevicePixels>,
-                wgpu::TextureFormat,
-            ),
-        ) -> Result<()> {
-            let mut target = self
-                .target
-                .take()
-                .filter(|(device, old_size, _, _)| device == &gpu.device && *old_size == size);
-            let new_target = target.is_none();
-            if new_target {
-                let (view, metal) = gpu.create_target(size)?;
-                target = Some((gpu.device.clone(), size, view, metal));
-            }
-            let (_, _, view, _) = target.as_ref().context("canvas target")?;
-            gpu.submit(|encoder| {
-                if new_target {
-                    clear_canvas(encoder, view);
-                }
-                paint(&gpu.device, &gpu.queue, encoder, view, size, CANVAS_FORMAT);
-            })?;
-            self.target = target;
-            Ok(())
-        }
-    }
-
     const SIDE: i32 = 16;
 
     fn full() -> Bounds<ScaledPixels> {
@@ -238,41 +186,26 @@ mod tests {
         size(DevicePixels(SIDE), DevicePixels(SIDE))
     }
 
-    fn clear_to(
-        color: wgpu::Color,
-    ) -> impl FnOnce(
-        &wgpu::Device,
-        &wgpu::Queue,
-        &mut wgpu::CommandEncoder,
-        &wgpu::TextureView,
-        Size<DevicePixels>,
-        wgpu::TextureFormat,
-    ) {
-        move |_, _, encoder, view, physical, format| {
-            assert_eq!((physical, format), (side(), CANVAS_FORMAT));
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-        }
+    fn clear_to(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, color: wgpu::Color) {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
     }
 
     /// Draws a full-screen triangle in blue with an ordinary WGSL pipeline.
     fn shade_blue(
         device: &wgpu::Device,
-        _: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
-        _: Size<DevicePixels>,
-        format: wgpu::TextureFormat,
     ) {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
@@ -298,7 +231,7 @@ mod tests {
                 module: &module,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(format.into())],
+                targets: &[Some(CANVAS_FORMAT.into())],
             }),
             primitive: Default::default(),
             depth_stencil: None,
@@ -335,16 +268,12 @@ mod tests {
     #[test]
     fn two_frames_are_ordered_on_the_gpu_in_both_directions() -> Result<()> {
         let mut renderer = MetalRenderer::new_headless(Default::default())?;
-        let mut canvas = MetalCanvas::default();
         let mask = ContentMask { bounds: full() };
         let radii = Corners::default();
 
-        canvas.render(
-            renderer.canvas_device()?,
-            side(),
-            clear_to(wgpu::Color::RED),
-        )?;
-        let texture = canvas.metal_texture().context("texture")?.retain();
+        let gpu = renderer.canvas_device()?;
+        let (view, texture) = gpu.create_target(side())?;
+        gpu.submit(|encoder| clear_to(encoder, &view, wgpu::Color::RED))?;
         assert_eq!(texture.storageMode(), MTLStorageMode::Private);
         assert_ne!(
             texture.hazardTrackingMode(),
@@ -358,14 +287,10 @@ mod tests {
         let (first, first_target) =
             renderer.commit_canvases(side(), &[(&texture, full(), mask, radii, 1.0)])?;
 
-        canvas.render(renderer.canvas_device()?, side(), shade_blue)?;
-        let same = canvas.metal_texture().context("texture")?;
-        assert!(
-            ptr_eq(&texture, same),
-            "one allocation is reused across frames"
-        );
+        let gpu = renderer.canvas_device()?;
+        gpu.submit(|encoder| shade_blue(gpu.device(), encoder, &view))?;
         let (second, second_target) =
-            renderer.commit_canvases(side(), &[(same, full(), mask, radii, 1.0)])?;
+            renderer.commit_canvases(side(), &[(&texture, full(), mask, radii, 1.0)])?;
 
         first.waitUntilCompleted();
         second.waitUntilCompleted();
@@ -383,19 +308,13 @@ mod tests {
     #[test]
     fn canvases_clip_fade_and_keep_painter_order() -> Result<()> {
         let mut renderer = MetalRenderer::new_headless(Default::default())?;
-        let (mut red, mut green) = (MetalCanvas::default(), MetalCanvas::default());
-        red.render(
-            renderer.canvas_device()?,
-            side(),
-            clear_to(wgpu::Color::RED),
-        )?;
-        green.render(
-            renderer.canvas_device()?,
-            side(),
-            clear_to(wgpu::Color::GREEN),
-        )?;
-        let red = red.metal_texture().context("red")?;
-        let green = green.metal_texture().context("green")?;
+        let gpu = renderer.canvas_device()?;
+        let (red_view, red) = gpu.create_target(side())?;
+        let (green_view, green) = gpu.create_target(side())?;
+        gpu.submit(|encoder| {
+            clear_to(encoder, &red_view, wgpu::Color::RED);
+            clear_to(encoder, &green_view, wgpu::Color::GREEN);
+        })?;
         let left_half = ContentMask {
             bounds: Bounds {
                 origin: point(ScaledPixels(0.), ScaledPixels(0.)),
@@ -406,8 +325,8 @@ mod tests {
         let (frame, target) = renderer.commit_canvases(
             side(),
             &[
-                (red, full(), ContentMask { bounds: full() }, radii, 1.0),
-                (green, full(), left_half, radii, 0.5),
+                (&red, full(), ContentMask { bounds: full() }, radii, 1.0),
+                (&green, full(), left_half, radii, 0.5),
             ],
         )?;
         frame.waitUntilCompleted();
@@ -420,12 +339,12 @@ mod tests {
     #[test]
     fn a_new_canvas_that_draws_nothing_is_transparent() -> Result<()> {
         let mut renderer = MetalRenderer::new_headless(Default::default())?;
-        let mut canvas = MetalCanvas::default();
-        canvas.render(renderer.canvas_device()?, side(), |_, _, _, _, _, _| {})?;
-        let texture = canvas.metal_texture().context("texture")?;
+        let gpu = renderer.canvas_device()?;
+        let (view, texture) = gpu.create_target(side())?;
+        gpu.submit(|encoder| clear_canvas(encoder, &view))?;
         let mask = ContentMask { bounds: full() };
         let (frame, target) = renderer
-            .commit_canvases(side(), &[(texture, full(), mask, Corners::default(), 1.0)])?;
+            .commit_canvases(side(), &[(&texture, full(), mask, Corners::default(), 1.0)])?;
         frame.waitUntilCompleted();
         let image = crate::metal_renderer::read_target(&target)?;
         assert_near(&image, [0, 0, 0, 0], (8, 8));
@@ -435,15 +354,13 @@ mod tests {
     #[test]
     fn a_canvas_outside_the_device_limits_is_refused() -> Result<()> {
         let mut renderer = MetalRenderer::new_headless(Default::default())?;
-        let mut canvas = MetalCanvas::default();
         let gpu = renderer.canvas_device()?;
         for bad in [
             size(DevicePixels(0), DevicePixels(4)),
             size(DevicePixels(1 << 20), DevicePixels(4)),
         ] {
-            assert!(canvas.render(gpu, bad, |_, _, _, _, _, _| {}).is_err());
+            assert!(gpu.create_target(bad).is_err());
         }
-        assert!(canvas.metal_texture().is_none());
         Ok(())
     }
 
@@ -499,99 +416,139 @@ mod tests {
             AppContext as _, Context, HeadlessAppContext, IntoElement, NoopTextSystem,
             ParentElement as _, Render, Styled as _, Window, div, px, rgb,
         };
-        use std::{cell::Cell, rc::Rc, sync::Arc};
+        use std::{
+            cell::{Cell, RefCell},
+            panic::{AssertUnwindSafe, catch_unwind},
+            rc::Rc,
+            sync::Arc,
+        };
 
-        struct Canvas(Rc<Cell<Option<wgpu::Color>>>);
-        impl Render for Canvas {
+        // Keep access to the window's renderer across unwinding.
+        struct Shared(Rc<RefCell<crate::MetalHeadlessRenderer>>);
+        impl gpui::PlatformHeadlessRenderer for Shared {
+            fn render_scene_to_image(
+                &mut self,
+                scene: &gpui::Scene,
+                size: Size<DevicePixels>,
+            ) -> Result<BgraImage> {
+                self.0.borrow_mut().render_scene_to_image(scene, size)
+            }
+
+            fn render_scene(
+                &mut self,
+                scene: &gpui::Scene,
+                size: Size<DevicePixels>,
+            ) -> Result<()> {
+                self.0.borrow_mut().render_scene(scene, size)
+            }
+
+            fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
+                self.0.borrow().sprite_atlas()
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Paint {
+            Clear(wgpu::Color),
+            Skip,
+            Panic,
+            Invalid,
+            Destroy,
+        }
+        struct Canvas {
+            paint: Cell<Paint>,
+            observed: Cell<Option<(wgpu::Device, bool)>>,
+        }
+        struct View(Rc<Canvas>);
+        impl Render for View {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let color = self.0.clone();
-                div().size_full().bg(rgb(0)).child(
+                let canvas = self.0.clone();
+                div().size_full().bg(rgb(0x0000ff)).child(
                     gpui_renderer_wgpu::wgpu_canvas("canvas", move |frame| {
-                        let Some(color) = color.get() else {
-                            frame.device().destroy();
-                            return;
-                        };
-                        frame.render_pass(
-                            gpui_renderer_wgpu::WgpuCanvasPassDescriptor {
-                                load: wgpu::LoadOp::Clear(color),
-                                ..Default::default()
-                            },
-                            |_| {},
-                        );
+                        assert_eq!(frame.size(), side());
+                        assert_eq!(frame.scale_factor(), 1.);
+                        let observed = (frame.device().clone(), frame.new_target());
+                        assert!(canvas.observed.replace(Some(observed)).is_none());
+                        match canvas.paint.get() {
+                            Paint::Clear(color) => frame.render_pass(
+                                gpui_renderer_wgpu::WgpuCanvasPassDescriptor {
+                                    load: wgpu::LoadOp::Clear(color),
+                                    ..Default::default()
+                                },
+                                |_| {},
+                            ),
+                            Paint::Skip => {}
+                            Paint::Panic => panic!("canvas paint"),
+                            Paint::Invalid => frame.render_pass(Default::default(), |pass| {
+                                // A draw without a pipeline fails validation on a live device.
+                                pass.draw(0..3, 0..1);
+                            }),
+                            Paint::Destroy => frame.device().destroy(),
+                        }
                     })
                     .size_full(),
                 )
             }
         }
 
-        let color = Rc::new(Cell::new(Some(wgpu::Color::RED)));
-        let mut cx = HeadlessAppContext::with_platform(
-            Arc::new(NoopTextSystem::new()),
-            Arc::new(()),
-            || Ok(Some(Box::new(crate::MetalHeadlessRenderer::new()?) as _)),
-        );
+        let canvas = Rc::new(Canvas {
+            paint: Cell::new(Paint::Skip),
+            observed: Cell::new(None),
+        });
+        let renderer = Rc::new(RefCell::new(crate::MetalHeadlessRenderer::new()?));
+        let mut cx =
+            HeadlessAppContext::with_platform(Arc::new(NoopTextSystem::new()), Arc::new(()), {
+                let renderer = renderer.clone();
+                move || Ok(Some(Box::new(Shared(renderer.clone())) as _))
+            });
         let window = cx.open_window(size(px(SIDE as f32), px(SIDE as f32)), |_, cx| {
-            cx.new(|_| Canvas(color.clone()))
+            cx.new(|_| View(canvas.clone()))
         })?;
         cx.simulate_window_scale_factor_change(window.into(), 1.);
-        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
-        for (paint, expected) in [
-            (Some(wgpu::Color::RED), [255, 0, 0, 255]),
-            (None, [0, 0, 0, 255]),
-            (Some(wgpu::Color::GREEN), [0, 255, 0, 255]),
-        ] {
-            color.set(paint);
-            assert_near(&cx.capture_screenshot(window.into())?, expected, (8, 8));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn panic_and_validation_error_drop_cached_target() -> Result<()> {
-        let mut renderer = MetalRenderer::new_headless(Default::default())?;
-        let gpu = renderer.canvas_device()?;
-        let mut canvas = MetalCanvas::default();
-        canvas.render(gpu, side(), clear_to(wgpu::Color::RED))?;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            canvas.render(gpu, side(), |_, _, _, _, _, _| panic!("paint"))
-        }));
-        assert!(result.is_err());
-        assert!(canvas.metal_texture().is_none());
-        canvas.render(gpu, side(), clear_to(wgpu::Color::RED))?;
-        // This fails validation independently of the valid command buffer.
-        let result = canvas.render(gpu, side(), |device, _, _, _, _, _| {
-            let _ = device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: 4,
-                usage: wgpu::BufferUsages::empty(),
-                mapped_at_creation: false,
-            });
-        });
-        assert!(result.is_err());
-        assert!(canvas.metal_texture().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn switching_devices_reallocates_even_at_the_same_size() -> Result<()> {
-        let mut first = MetalRenderer::new_headless(Default::default())?;
-        let mut second = MetalRenderer::new_headless(Default::default())?;
-        let mut canvas = MetalCanvas::default();
-        canvas.render(first.canvas_device()?, side(), clear_to(wgpu::Color::RED))?;
-        let old = canvas.metal_texture().context("first texture")?.retain();
-        canvas.render(second.canvas_device()?, side(), |_, _, _, _, _, _| {})?;
-        let texture = canvas.metal_texture().context("second texture")?;
-        assert!(!ptr_eq(&old, texture));
-        let mask = ContentMask { bounds: full() };
-        let (frame, target) =
-            second.commit_canvases(side(), &[(texture, full(), mask, Corners::default(), 1.0)])?;
-        frame.waitUntilCompleted();
-        let image = crate::metal_renderer::read_target(&target)?;
-        assert_near(&image, [0, 0, 0, 0], (8, 8));
-        Ok(())
-    }
-
-    fn ptr_eq(a: &ProtocolObject<dyn MTLTexture>, b: &ProtocolObject<dyn MTLTexture>) -> bool {
-        std::ptr::eq(a, b)
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            // A no-op retry must see a fresh transparent target after each failure.
+            let background = [0, 0, 255, 255];
+            let red = [255, 0, 0, 255];
+            let green = [0, 255, 0, 255];
+            let mut device = None;
+            let mut replace_device = false;
+            for (action, expected, fresh) in [
+                (Paint::Clear(wgpu::Color::RED), red, true),
+                (Paint::Skip, red, false),
+                (Paint::Panic, background, false),
+                (Paint::Skip, background, true),
+                (Paint::Clear(wgpu::Color::GREEN), green, false),
+                (Paint::Invalid, background, false),
+                (Paint::Skip, background, true),
+                (Paint::Clear(wgpu::Color::RED), red, false),
+                (Paint::Destroy, background, false),
+                (Paint::Skip, background, true),
+                (Paint::Clear(wgpu::Color::GREEN), green, false),
+            ] {
+                canvas.paint.set(action);
+                if matches!(action, Paint::Panic) {
+                    // Catch inside the update so GPUI can restore the window normally.
+                    let panic = catch_unwind(AssertUnwindSafe(|| window.render_to_image()))
+                        .err()
+                        .context("canvas did not panic")?;
+                    assert_eq!(panic.downcast_ref::<&str>(), Some(&"canvas paint"));
+                } else {
+                    assert_near(&window.render_to_image()?, expected, (8, 8));
+                }
+                assert_eq!(
+                    renderer.borrow().canvas_cache_is_empty(),
+                    matches!(action, Paint::Panic | Paint::Invalid | Paint::Destroy),
+                    "{action:?}"
+                );
+                let (current, new_target) = canvas.observed.take().context("canvas was skipped")?;
+                assert_eq!(new_target, fresh, "{action:?}");
+                if let Some(previous) = device.replace(current.clone()) {
+                    assert_eq!(previous != current, replace_device, "{action:?}");
+                }
+                replace_device = matches!(action, Paint::Destroy);
+            }
+            Ok(())
+        })?
     }
 }
