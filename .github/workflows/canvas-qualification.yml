@@ -1,4 +1,4 @@
-name: Isolate simultaneous Windows canvas initialization
+name: Check concurrent Windows teapot rendering
 on:
   push:
     branches: [wgpu-canvas-validation]
@@ -18,42 +18,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
-      - name: Exercise concurrent canvas creation with the production code
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat >pair_test.py <<'PYCODE'
-          import subprocess, os, json, sys, pathlib
-          lines=subprocess.check_output(['cargo','test','--no-run','--locked','-p','gpui_platform','--features','wgpu,test-support','--example','wgpu_teapot','--message-format=json-render-diagnostics'],text=True).splitlines()
-          exe,=[x['executable'] for x in map(json.loads,lines) if x.get('executable') and x['target']['name']=='wgpu_teapot']
-          filters=['tests::only_changed_targets_are_drawn','tests::phone_frame_contains_the_lit_teapot_below_the_toolbar','--exact','--test-threads=2','--nocapture']
-          def series(case, count, filters):
-              print('::group::'+case,flush=True)
-              errors=[]
-              for i in range(count):
-                  env=os.environ.copy()
-                  if case not in ('original','default','suite'):
-                      env['GPUI_'+case]='1'
-                  if i==0 and case not in ('original','suite'): env['GPUI_TRACE_PAIR']='1'
-                  p=subprocess.run([exe,*filters],capture_output=True,text=True,errors="replace",env=env,timeout=60)
-                  output=p.stdout+p.stderr
-                  if i==0 or (p.returncode and not errors): print(output,flush=True)
-                  if p.returncode: errors.append(hex(p.returncode&0xffffffff))
-                  elif ('2 passed;' if filters else '12 passed;') not in output: raise ValueError(output)
-              print('Result',case, count-len(errors),'passed out of',count,'errors',errors,flush=True)
-              print('::endgroup::',flush=True)
-              return errors
-          if sys.argv[1]=='baseline':
-              a=series('original',5,filters)
-              b=series('suite',4,[])
-              open('pair-stats.txt','w').write(str(len(a)+len(b)))
-          else:
-              for c in ['default','TLS','FXC','NO_DEBUG','LOCK_DEVICE','LOCK_SHADER','LOCK_TEXT','LOCK_INTEROP','NO_LABELS','SINGLE','KEEP_BUFFER']:
-                  series(c,4,filters)
-              if int(open('pair-stats.txt').read()): raise SystemExit('Unmodified Windows test failure reproduced.')
-          PYCODE
-          python -u pair_test.py baseline
-      - name: Separate shared state in the temporary runner checkout
+      - name: Compare simultaneous renderers with independent initialization
         shell: bash
         run: |
           set -euo pipefail
@@ -113,5 +78,55 @@ jobs:
           main = t / 'main.rs'
           for s in ['Drag to orbit \u00b7 Scroll to zoom', 'Reset view']:
               subst(main, '.child("'+s+'")','.child(if std::env::var_os("GPUI_NO_LABELS").is_some() { "" } else { "'+s+'" })')
+          h=d.with_name('headless.rs')
+          mark(h, 'self.renderer\n            .read_render_target(gpui::WindowBackgroundAppearance::Opaque)', 'readback')
+          mark(p, 'assert_eq!(image.size(), size(DevicePixels(360), DevicePixels(640)));','phone pixels')
+          mark(p, 'let mut resize = |size|', 'before resize')
+          mark(p, 'let first = draw(cx, a, 1.)?;', 'retained ready')
+          mark(p, 'let image = cx.capture_screenshot(window.into())?;', 'phone ready')
+          mark(r, 'let vertices = device.create_buffer_init', 'making vertices')
+          mark(r, 'let indices = device.create_buffer_init', 'making indices')
+          mark(r, 'let uniforms = device.create_buffer(', 'making uniforms')
+          mark(r, 'frame.render_pass(desc, |pass| {', 'record pass')
+          insert(r,'device.create_render_pipeline(','''if std::env::var_os("GPUI_TRACE_PAIR").is_some() { eprintln!("Stage {:?} drawing {name}", std::thread::current().name()); }''')
+          def gate(path,anchor,id):
+              insert(path,anchor,'''{
+                  static TURN: std::sync::Barrier = std::sync::Barrier::new(2);
+                  thread_local! { static ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+                  if std::env::var_os("GPUI_SYNC_'''+id+'''").is_some() && !ONCE.with(|flag| flag.replace(true)) { TURN.wait(); }
+              }'''.replace('static TURN: std::sync::Barrier = std::sync::Barrier::new(2);','static TURN: std::sync::LazyLock<std::sync::Barrier> = std::sync::LazyLock::new(|| std::sync::Barrier::new(2));'))
+          gate(d, 'let desc = devices.adapter_desc()?;', 'DEVICE')
+          gate(r, 'let shader = device.create_shader_module', 'SHADER')
+          gate(r, 'device.create_render_pipeline(', 'PIPELINE')
+          gate(d, 'self.submit(encoder, scope)?;', 'SUBMIT')
+
           PYCODE
-          python -u pair_test.py controls
+          python -u - <<'PYCODE'
+          import subprocess, os, json, sys, pathlib
+          lines=subprocess.check_output(['cargo','test','--no-run','--locked','-p','gpui_platform','--features','wgpu,test-support','--example','wgpu_teapot','--message-format=json-render-diagnostics'],text=True).splitlines()
+          exe,=[x['executable'] for x in map(json.loads,lines) if x.get('executable') and x['target']['name']=='wgpu_teapot']
+          filters=['tests::only_changed_targets_are_drawn','tests::phone_frame_contains_the_lit_teapot_below_the_toolbar','--exact','--test-threads=2','--nocapture']
+          failures=0
+          for case in ('default','TLS','LOCK_DEVICE','LOCK_SHADER','NO_LABELS','LOCK_INTEROP','SYNC_DEVICE','SYNC_SHADER','SYNC_PIPELINE','SYNC_SUBMIT'):
+              count = 20 if case in ('default','TLS','LOCK_DEVICE','LOCK_SHADER') else 12
+              fail=0
+              print('::group::'+case,flush=True)
+              for i in range(count):
+                  env=os.environ.copy()
+                  if case!='default': env['GPUI_'+case]='1'
+                  env['GPUI_TRACE_PAIR']='1'
+                  p=subprocess.run([exe,*filters],capture_output=True,text=True,errors="replace",env=env,timeout=35)
+                  output=p.stdout+p.stderr
+                  if p.returncode:
+                      fail+=1
+                      steps=[x for x in output.splitlines() if 'Stage ' in x]
+                      print('Failure',case,i,hex(p.returncode&0xffffffff),flush=True)
+                      if fail==1 or not steps: print(output,flush=True)
+                      else: print('\n'.join(steps[-5:]),flush=True)
+                  elif '2 passed;' not in output: raise ValueError(output)
+              failures+=fail
+              print('Result',case,count-fail,'out of',count,'failed', fail,flush=True)
+              print('::endgroup::', flush=True)
+          if failures: raise SystemExit('A concurrent example test failed')
+
+          PYCODE
