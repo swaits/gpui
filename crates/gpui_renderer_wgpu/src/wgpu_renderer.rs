@@ -3435,6 +3435,93 @@ mod tests {
         }
 
         #[test]
+        fn canvas_bundles_run_with_the_pass_blend_constant_and_viewport() -> anyhow::Result<()> {
+            const SHADER: &str = r"
+                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    return vec4f(f32(i % 2) * 4.0 - 1.0, f32(i / 2) * 4.0 - 1.0, 0.0, 1.0);
+                }
+                @fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }";
+            let paint = wgpu_canvas("a", |frame| {
+                let device = frame.device;
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: None,
+                    source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+                });
+                // Each draw adds the blend constant to the color already there.
+                let add_constant = wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Constant,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::REPLACE,
+                };
+                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: None,
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: None,
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: crate::CANVAS_FORMAT,
+                            blend: Some(add_constant),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+                let mut bundle =
+                    device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                        color_formats: &[Some(crate::CANVAS_FORMAT)],
+                        sample_count: 1,
+                        ..Default::default()
+                    });
+                bundle.set_pipeline(&pipeline);
+                bundle.draw(0..3, 0..1);
+                let bundle = bundle.finish(&Default::default());
+                let desc = WgpuCanvasPassDescriptor {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLUE),
+                    ..Default::default()
+                };
+                frame.render_pass(desc, |pass| {
+                    pass.set_viewport(0., 0., 4., 16., 0., 1.);
+                    pass.set_blend_constant(wgpu::Color::RED);
+                    pass.set_pipeline(&pipeline);
+                    pass.draw(0..3, 0..1);
+                    pass.set_viewport(4., 0., 4., 16., 0., 1.);
+                    pass.set_blend_constant(wgpu::Color {
+                        g: 64. / 255.,
+                        ..wgpu::Color::BLACK
+                    });
+                    pass.execute_bundles(&[&bundle, &bundle]);
+                    pass.set_viewport(8., 0., 4., 16., 0., 1.);
+                    pass.execute_bundles(&[&bundle]);
+                });
+            });
+            let paint = paint.into_element().paint_callback();
+            let frame = scene([canvas("a", bounds(0., 0., 16.), &paint).into()]);
+            let image =
+                WgpuHeadlessRenderer::new()?.render_scene_to_image(&frame, device_size(16, 16))?;
+            assert_eq!(
+                [2, 6, 10, 14].map(|x| rgb(&image, x, 8)),
+                [[255, 0, 255], [0, 128, 255], [0, 64, 255], [0, 0, 255]],
+                "direct draw, two bundles, one bundle, outside every viewport"
+            );
+            Ok(())
+        }
+
+        #[test]
         fn rejected_canvas_commands_force_every_target_to_be_redrawn() -> anyhow::Result<()> {
             // Keep deliberate device errors out of the shared headless device.
             let (context, format) = WgpuContext::create_headless()?;
