@@ -1233,6 +1233,8 @@ pub struct GpuCanvas {
     pub bounds: Bounds<ScaledPixels>,
     /// The clip applied to the canvas.
     pub content_mask: ContentMask<ScaledPixels>,
+    /// Corner radii for compositing the canvas texture, in device pixels.
+    pub corner_radii: Corners<ScaledPixels>,
     /// The inherited element opacity the canvas is composited at.
     pub opacity: f32,
     /// The window's scale factor when the canvas was painted.
@@ -1251,6 +1253,7 @@ impl Debug for GpuCanvas {
             order,
             bounds,
             content_mask,
+            corner_radii,
             opacity,
             scale_factor,
             id,
@@ -1260,6 +1263,7 @@ impl Debug for GpuCanvas {
             .field("order", order)
             .field("bounds", bounds)
             .field("content_mask", content_mask)
+            .field("corner_radii", corner_radii)
             .field("opacity", opacity)
             .field("scale_factor", scale_factor)
             .field("id", &format_args!("{id}"))
@@ -1479,6 +1483,7 @@ mod tests {
             order: 0,
             bounds: square(x),
             content_mask: ContentMask { bounds: square(x) },
+            corner_radii: Corners::default(),
             opacity: 0.5,
             scale_factor: 2.,
             id: GlobalElementId::new(&[ElementId::Name(id.to_string().into())]),

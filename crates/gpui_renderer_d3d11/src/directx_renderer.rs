@@ -14,7 +14,7 @@ use gpui::{
     Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 #[cfg(feature = "wgpu")]
-use gpui::{AtlasTextureKind, AtlasTile, Bounds, Corners, GpuCanvas, Point, TileId};
+use gpui::{AtlasTextureKind, AtlasTile, Bounds, GpuCanvas, Point, TileId};
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
 use windows::Win32::Graphics::Direct3D11::{
@@ -1781,7 +1781,7 @@ fn canvas_sprite(canvas: &GpuCanvas, size: Size<DevicePixels>) -> PolychromeSpri
         opacity: canvas.opacity,
         bounds: canvas.bounds,
         content_mask: canvas.content_mask,
-        corner_radii: Corners::default(),
+        corner_radii: canvas.corner_radii,
     }
 }
 

@@ -1695,7 +1695,7 @@ impl WgpuRendererCore {
                 opacity: canvas.opacity,
                 bounds: canvas.bounds,
                 content_mask: canvas.content_mask,
-                corner_radii: Default::default(),
+                corner_radii: canvas.corner_radii,
             })
             .collect()
     }
@@ -3181,6 +3181,7 @@ mod tests {
                 order: 0,
                 bounds: at,
                 content_mask: ContentMask { bounds: at },
+                corner_radii: Corners::default(),
                 opacity: 1.0,
                 scale_factor: 2.0,
                 id: id(name),
