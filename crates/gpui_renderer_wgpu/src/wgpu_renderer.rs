@@ -1053,28 +1053,39 @@ impl WgpuRendererCore {
     }
 }
 
+fn drawable_size_change(
+    size: Size<DevicePixels>,
+    current: (u32, u32),
+    max_texture_size: u32,
+) -> Option<(u32, u32)> {
+    let clamp = |dimension: i32| (dimension.max(1) as u32).min(max_texture_size.max(1));
+    let normalized = (clamp(size.width.0), clamp(size.height.0));
+    (normalized != current).then_some(normalized)
+}
+
 impl WgpuRenderer {
     /// Records the new drawable size and reconfigures the surface when one is present.
     /// The size is kept even without GPU resources so that recovery restores it.
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
-        let width = size.width.0 as u32;
-        let height = size.height.0 as u32;
-
-        if width == self.surface_config.width && height == self.surface_config.height {
+        let current = (self.surface_config.width, self.surface_config.height);
+        let Some((clamped_width, clamped_height)) =
+            drawable_size_change(size, current, self.max_texture_size)
+        else {
             return;
-        }
+        };
 
-        let clamped_width = width.min(self.max_texture_size);
-        let clamped_height = height.min(self.max_texture_size);
-        if clamped_width != width || clamped_height != height {
+        let width = size.width.0;
+        let height = size.height.0;
+        let max_texture_size = i64::from(self.max_texture_size);
+        if i64::from(width) > max_texture_size || i64::from(height) > max_texture_size {
             warn!(
                 "Requested surface size ({}, {}) exceeds maximum texture dimension {}. \
                  Clamping to ({}, {}). Window content may not fill the entire window.",
                 width, height, self.max_texture_size, clamped_width, clamped_height
             );
         }
-        self.surface_config.width = clamped_width.max(1);
-        self.surface_config.height = clamped_height.max(1);
+        self.surface_config.width = clamped_width;
+        self.surface_config.height = clamped_height;
 
         if let RendererState::Ready { surface, core } = &self.state {
             surface.configure(&core.resources.device, &self.surface_config);
@@ -2989,6 +3000,72 @@ mod tests {
     };
     #[cfg(target_os = "linux")]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    #[test]
+    fn drawable_resize_respects_boundaries_on_both_axes() {
+        const MAX: u32 = 64;
+        let cases = [
+            (i32::MIN, 1),
+            (-32, 1),
+            (-1, 1),
+            (0, 1),
+            (1, 1),
+            (2, 2),
+            (32, 32),
+            (63, 63),
+            (64, 64),
+            (65, 64),
+            (i32::MAX, 64),
+        ];
+        for (width, expected_width) in cases {
+            for (height, expected_height) in cases {
+                let size = Size {
+                    width: DevicePixels(width),
+                    height: DevicePixels(height),
+                };
+                let expected = (expected_width, expected_height);
+                assert_eq!(
+                    drawable_size_change(size, (16, 16), MAX),
+                    Some(expected),
+                    "first request for {width} × {height}"
+                );
+                assert_eq!(
+                    drawable_size_change(size, expected, MAX),
+                    None,
+                    "repeated request for {width} × {height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drawable_resize_only_changes_the_effective_size() {
+        let mut current = (20, 30);
+        let mut changes = Vec::new();
+        for (width, height) in [
+            (65, 30),
+            (65, 30),
+            (64, 30),
+            (0, 0),
+            (0, 0),
+            (-1, -1),
+            (10, 11),
+            (12, 13),
+            (12, 13),
+            (5, 4),
+            (5, 4),
+        ] {
+            let size = Size {
+                width: DevicePixels(width),
+                height: DevicePixels(height),
+            };
+            if let Some(next) = drawable_size_change(size, current, 64) {
+                changes.push(next);
+                current = next;
+            }
+        }
+        assert_eq!(changes, [(64, 30), (1, 1), (10, 11), (12, 13), (5, 4)]);
+    }
 
     #[cfg(target_os = "linux")]
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
