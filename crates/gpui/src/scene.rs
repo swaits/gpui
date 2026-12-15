@@ -101,7 +101,15 @@ pub struct Scene {
 #[expect(missing_docs)]
 impl Scene {
     pub fn clear(&mut self) {
-        self.paint_operations.clear();
+        // Drop paths and canvases directly. With both in the enum, Vec::clear
+        // can call the Primitive destructor for every quad and sprite too.
+        for op in self.paint_operations.drain(..) {
+            if let PaintOperation::Primitive(Primitive::Path(path)) = op {
+                drop(path);
+            } else if let PaintOperation::Primitive(Primitive::GpuCanvas(canvas)) = op {
+                drop(canvas);
+            }
+        }
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.layers.clear();
@@ -324,7 +332,7 @@ impl Scene {
                 self.surfaces.push(surface);
             }
             Primitive::GpuCanvas(canvas) => {
-                let mut canvas = GpuCanvas::clone(canvas);
+                let mut canvas = canvas.clone();
                 canvas.order = order;
                 self.gpu_canvases.push(canvas);
             }
@@ -430,7 +438,9 @@ impl Scene {
             (sprite.order, sprite.tile.texture_id.index)
         });
         self.surfaces.sort_by_key(|surface| surface.order);
-        self.gpu_canvases.sort_by_key(|canvas| canvas.order);
+        if !self.gpu_canvases.is_sorted_by_key(|canvas| canvas.order) {
+            self.gpu_canvases.sort_by_key(|canvas| canvas.order);
+        }
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
@@ -635,9 +645,7 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
-    /// Shared so that dropping a primitive stays small enough to inline: the canvas owns two
-    /// references, and every primitive in the scene would pay for checking them.
-    GpuCanvas(Rc<GpuCanvas>),
+    GpuCanvas(GpuCanvas),
     NativeView(PaintNativeView),
 }
 
@@ -771,10 +779,6 @@ impl<'a> Iterator for BatchIterator<'a> {
                 PrimitiveKind::Surface,
             ),
             (
-                self.gpu_canvases_iter.peek().map(|canvas| canvas.order),
-                PrimitiveKind::GpuCanvas,
-            ),
-            (
                 self.native_views_iter
                     .peek()
                     .map(|native_view| native_view.order),
@@ -784,8 +788,7 @@ impl<'a> Iterator for BatchIterator<'a> {
         // The next batch starts at the lowest key and ends before the second lowest.
         let mut first = (u32::MAX, PrimitiveKind::NativeView);
         let mut max_order_and_kind = first;
-        for (order, kind) in orders_and_kinds {
-            let Some(order) = order else { continue };
+        let mut consider = |order, kind| {
             let key = (order, kind);
             if key < first {
                 max_order_and_kind = first;
@@ -793,6 +796,14 @@ impl<'a> Iterator for BatchIterator<'a> {
             } else if key < max_order_and_kind {
                 max_order_and_kind = key;
             }
+        };
+        for (order, kind) in orders_and_kinds {
+            if let Some(order) = order {
+                consider(order, kind);
+            }
+        }
+        if let Some(canvas) = self.gpu_canvases_iter.peek() {
+            consider(canvas.order, PrimitiveKind::GpuCanvas);
         }
         let (order, batch_kind) = first;
         if order == u32::MAX {
@@ -1282,7 +1293,7 @@ impl Debug for GpuCanvas {
 
 impl From<GpuCanvas> for Primitive {
     fn from(canvas: GpuCanvas) -> Self {
-        Primitive::GpuCanvas(Rc::new(canvas))
+        Primitive::GpuCanvas(canvas)
     }
 }
 
@@ -1664,8 +1675,11 @@ mod tests {
             &scene.gpu_canvases[0].paint,
             &previous.gpu_canvases[0].paint
         ));
+        let paint = Rc::downgrade(&scene.gpu_canvases[0].paint);
+        drop(previous);
         scene.clear();
         assert!(scene.gpu_canvases.is_empty());
+        assert!(paint.upgrade().is_none());
     }
 
     #[test]
