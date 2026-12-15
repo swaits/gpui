@@ -3190,7 +3190,7 @@ mod frame_tests {
         let logical = state.bounds.size.map(|v| f32::from(v) as i32);
         assert_eq!(
             destination,
-            viewport.map(|_| (logical.width, logical.height))
+            viewport.map(|_| (logical.width.max(1), logical.height.max(1)))
         );
         commits
     }
@@ -3237,6 +3237,29 @@ mod frame_tests {
             states: vec![],
         });
         window.handle_xdg_surface_event(xdg_surface::Event::Configure { serial: 1 });
+    }
+
+    #[gpui::test]
+    fn a_local_present_supersedes_the_pending_viewport_commit(cx: &gpui::TestAppContext) {
+        let (window, _connection, _peer) = window_on_wire(cx, 6, true, Rc::new(Cell::new(true)));
+        configure(&window, 800, 600);
+        assert!(!window.state.borrow().pending_viewport_commit);
+        window.frame_callback_fired(None);
+        WaylandWindowStatePtr::dispatch_native_frames(std::slice::from_ref(&window), || {});
+
+        // Park on an idle tick, then let a local redraw run before the native flush.
+        let draw = window.callbacks.borrow_mut().request_frame.take();
+        window.callbacks.borrow_mut().request_frame = Some(Box::new(|_| {}));
+        window.frame_callback_fired(None);
+        WaylandWindowStatePtr::dispatch_native_frames(std::slice::from_ref(&window), || {});
+        window.callbacks.borrow_mut().request_frame = draw;
+        assert_eq!(window.frame_loop.get(), FrameLoop::Parked);
+
+        window.request_redraw();
+        configure(&window, 900, 600);
+        assert!(window.state.borrow().pending_viewport_commit);
+        window.scheduled_frame_fired();
+        assert!(!window.needs_dispatch(FrameRequestSource::NativeCallback));
     }
 
     #[gpui::test]
@@ -3339,6 +3362,7 @@ mod frame_tests {
             ((false, 3, 600.5, 400.25), (1800, 1200, 3)),
             ((true, 3, 600.5, 400.25), (1802, 1201, 1)),
             ((false, 2, 0.2, 400.), (2, 800, 2)),
+            ((true, 2, 0.2, 0.2), (1, 1, 1)),
             // Even one logical pixel is over the limit.
             ((false, 20000, 600., 400.), (16384, 16384, 16384)),
         ];
