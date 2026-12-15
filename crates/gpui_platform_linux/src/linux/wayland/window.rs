@@ -740,23 +740,25 @@ impl WaylandWindowState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PresentationState {
     Unpresented,
-    Presented,
+    Presented(Size<Pixels>),
     RetryBeforeFirstPresent,
     RetryAfterPresent,
 }
 
 impl PresentationState {
-    fn requires_presentation(self) -> bool {
-        matches!(
-            self,
-            Self::RetryBeforeFirstPresent | Self::RetryAfterPresent
-        )
+    fn requires_presentation(self, size: Size<Pixels>) -> bool {
+        match self {
+            Self::Unpresented => false,
+            // A resize must cover the window even when inactive frames are capped.
+            Self::Presented(previous) => previous != size,
+            Self::RetryBeforeFirstPresent | Self::RetryAfterPresent => true,
+        }
     }
 
     fn failed(self) -> Self {
         match self {
             Self::Unpresented | Self::RetryBeforeFirstPresent => Self::RetryBeforeFirstPresent,
-            Self::Presented | Self::RetryAfterPresent => Self::RetryAfterPresent,
+            Self::Presented(_) | Self::RetryAfterPresent => Self::RetryAfterPresent,
         }
     }
 }
@@ -768,7 +770,7 @@ enum FrameLoop {
     RescheduleRequested,
     PresentationFailed,
     AwaitingCallback,
-    Scheduled,
+    Scheduled(Option<Instant>, FrameRequestSource),
     RetryScheduled,
     Parked,
 }
@@ -953,13 +955,20 @@ impl WaylandWindowStatePtr {
         state.children.values().any(|&blocking| blocking)
     }
 
-    pub(crate) fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
+    // A configure can follow wl_callback.done in the same dispatch. Let the
+    // queue drain before drawing, keeping the compositor's original signal.
+    fn queue_frame(&self, signal_at: Option<Instant>, source: FrameRequestSource) {
+        self.frame_loop.set(FrameLoop::Scheduled(signal_at, source));
+        self.frame_ping.ping();
+    }
+
+    fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
         self.frame_loop.set(FrameLoop::Ticking);
         let state = self.state.borrow();
         // GPUI may throttle this tick without calling draw, so leave the request
         // latched until a draw actually reaches the renderer.
         let force_render = state.redraw_requested;
-        let require_presentation = state.presentation.requires_presentation();
+        let require_presentation = state.presentation.requires_presentation(state.bounds.size);
         drop(state);
 
         let mut callbacks = self.callbacks.borrow_mut();
@@ -987,7 +996,7 @@ impl WaylandWindowStatePtr {
             return;
         }
 
-        if state.presentation.requires_presentation() {
+        if state.presentation.requires_presentation(state.bounds.size) {
             // Before the first present, or when throttling skipped draw, a
             // callback may never arrive. Otherwise let the compositor pace
             // retries so an occluded window does not keep polling.
@@ -1028,7 +1037,7 @@ impl WaylandWindowStatePtr {
         // timer owned the render-loop wakeup.
         self.state.borrow_mut().pending_frame_callback = None;
         if self.frame_loop.get() == FrameLoop::AwaitingCallback {
-            self.frame(signal_at, FrameRequestSource::NativeCallback);
+            self.queue_frame(signal_at, FrameRequestSource::NativeCallback);
         }
     }
 
@@ -1044,21 +1053,21 @@ impl WaylandWindowStatePtr {
                 }
             }
         }
-        if self.frame_loop.get() == FrameLoop::Scheduled {
-            // Stamped when the frame turn starts rather than when it was
-            // scheduled, as display-driven signals are on other platforms:
-            // input dispatched before then isn't the frame's work. The wait
-            // from the first invalidation is journaled as the pending frame.
-            self.frame(
-                PlatformFrameSignal::capture(Instant::now),
-                FrameRequestSource::LocalSchedule,
-            );
+        if let FrameLoop::Scheduled(signal_at, source) = self.frame_loop.get() {
+            // Ordinary invalidations are timed from the start of the frame turn.
+            let signal_at = match source {
+                FrameRequestSource::LocalSchedule => {
+                    signal_at.or_else(|| PlatformFrameSignal::capture(Instant::now))
+                }
+                FrameRequestSource::NativeCallback => signal_at,
+            };
+            self.frame(signal_at, source);
         }
     }
 
     pub(crate) fn retry_timer_fired(&self, signal_at: Instant) {
         if self.frame_loop.get() == FrameLoop::RetryScheduled {
-            self.frame(
+            self.queue_frame(
                 PlatformFrameSignal::capture(|| signal_at),
                 FrameRequestSource::LocalSchedule,
             );
@@ -1072,15 +1081,18 @@ impl WaylandWindowStatePtr {
     pub(crate) fn schedule_frame(&self) {
         match self.frame_loop.get() {
             FrameLoop::Parked => {
-                self.frame_loop.set(FrameLoop::Scheduled);
-                self.frame_ping.ping();
+                self.queue_frame(None, FrameRequestSource::LocalSchedule);
             }
             FrameLoop::Ticking => {
                 self.frame_loop.set(FrameLoop::RescheduleRequested);
             }
-            // A wake is already armed: a ping or retry timer is in flight, or a
-            // presented buffer guarantees a compositor frame callback.
-            _ => {}
+            // Wait for the initial configure, an armed wake, or completion of this tick.
+            FrameLoop::Unconfigured
+            | FrameLoop::Scheduled(..)
+            | FrameLoop::AwaitingCallback
+            | FrameLoop::RetryScheduled
+            | FrameLoop::RescheduleRequested
+            | FrameLoop::PresentationFailed => {}
         }
     }
 
@@ -1202,15 +1214,25 @@ impl WaylandWindowStatePtr {
             // intermediate sizes here can make the compositor request them again.
             if resized
                 && state.viewport.is_some()
-                && state.presentation == PresentationState::Presented
+                && matches!(
+                    state.presentation,
+                    PresentationState::Presented(_) | PresentationState::RetryAfterPresent
+                )
             {
+                if !state.pending_viewport_commit
+                    && !matches!(
+                        self.frame_loop.get(),
+                        FrameLoop::Scheduled(..) | FrameLoop::Parked
+                    )
+                {
+                    self.frame_ping.ping();
+                }
                 state.pending_viewport_commit = true;
-                self.frame_ping.ping();
             }
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             update_window(state);
             if initial_configure {
-                self.frame(None, FrameRequestSource::NativeCallback);
+                self.queue_frame(None, FrameRequestSource::NativeCallback);
             } else {
                 self.request_redraw();
             }
@@ -2080,11 +2102,11 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        state.pending_viewport_commit = false;
         // A burst of configures needs one swapchain, sized for the frame we present.
         renderer.update_drawable_size(state.bounds.to_device_pixels(state.scale).size);
         if renderer.draw(scene) {
-            state.presentation = PresentationState::Presented;
+            state.pending_viewport_commit = false;
+            state.presentation = PresentationState::Presented(state.bounds.size);
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {
             state.presentation = state.presentation.failed();
@@ -2681,7 +2703,7 @@ mod presentation_state_tests {
             PresentationState::RetryBeforeFirstPresent
         );
         assert_eq!(
-            PresentationState::Presented.failed(),
+            PresentationState::Presented(Default::default()).failed(),
             PresentationState::RetryAfterPresent
         );
         assert_eq!(
@@ -2691,11 +2713,16 @@ mod presentation_state_tests {
     }
 
     #[test]
-    fn only_retry_states_require_presentation() {
-        assert!(!PresentationState::Unpresented.requires_presentation());
-        assert!(!PresentationState::Presented.requires_presentation());
-        assert!(PresentationState::RetryBeforeFirstPresent.requires_presentation());
-        assert!(PresentationState::RetryAfterPresent.requires_presentation());
+    fn retries_and_changed_sizes_require_presentation() {
+        let size = gpui::size(gpui::px(600.), gpui::px(400.));
+        assert!(!PresentationState::Unpresented.requires_presentation(size));
+        assert!(!PresentationState::Presented(size).requires_presentation(size));
+        assert!(
+            PresentationState::Presented(size)
+                .requires_presentation(gpui::size(gpui::px(1000.), gpui::px(704.)))
+        );
+        assert!(PresentationState::RetryBeforeFirstPresent.requires_presentation(size));
+        assert!(PresentationState::RetryAfterPresent.requires_presentation(size));
     }
 }
 
@@ -2761,5 +2788,169 @@ mod rounded_rect_tests {
             let area = Bounds::new(point(10, 20), dimensions);
             assert!(rectangles(area, Corners::all(px(4.0))).is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use std::{os::unix::net::UnixStream, time::Duration};
+
+    #[gpui::test]
+    fn frame_callback_before_resize_draws_only_the_latest_size(cx: &gpui::TestAppContext) {
+        // Use real event handlers and the frame ping, with inert protocol objects
+        // and a request_frame recorder in place of the GPU.
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let connection = wayland_client::Connection::from_socket(socket).unwrap();
+        let backend = connection.backend().downgrade();
+        let (frame_ping, source) = calloop::ping::make_ping().unwrap();
+        let (globals, client) = Globals::inert(
+            &connection,
+            cx.foreground_executor().clone(),
+            frame_ping.clone(),
+        );
+        let bounds = Bounds::new(Point::default(), size(px(600.), px(400.)));
+        let state = Rc::new(RefCell::new(WaylandWindowState {
+            surface_state: WaylandSurfaceState::Xdg(WaylandXdgSurfaceState {
+                xdg_surface: Proxy::inert(backend.clone()),
+                toplevel: Proxy::inert(backend.clone()),
+                decoration: None,
+                dialog: None,
+            }),
+            parent: None,
+            children: Default::default(),
+            surface: Proxy::inert(backend.clone()),
+            app_id: None,
+            appearance: WindowAppearance::Light,
+            kde_blur: None,
+            background_effects: None,
+            viewport: Some(Proxy::inert(backend.clone())),
+            outputs: Default::default(),
+            display: None,
+            globals,
+            renderer: None,
+            bounds,
+            scale: 1.25,
+            input_handler: None,
+            decorations: WindowDecorations::Server,
+            background_appearance: WindowBackgroundAppearance::Opaque,
+            fullscreen: false,
+            maximized: false,
+            visibility: WindowVisibility::Visible,
+            tiling: Tiling::default(),
+            window_bounds: bounds,
+            client,
+            handle: gpui::WindowHandle::<gpui::Empty>::new(1.into()).into(),
+            active: false,
+            hovered: false,
+            redraw_requested: true,
+            presentation: PresentationState::Presented(bounds.size),
+            pending_viewport_commit: false,
+            pending_frame_callback: Some(Proxy::inert(backend)),
+            in_progress_configure: None,
+            in_progress_window_controls: None,
+            window_controls: WindowControls::default(),
+            client_inset: None,
+            client_corner_radii: Corners::default(),
+            accesskit_adapter: None,
+        }));
+        let window = WaylandWindowStatePtr {
+            state: state.clone(),
+            callbacks: Default::default(),
+            frame_loop: Rc::new(Cell::new(FrameLoop::AwaitingCallback)),
+            frame_ping,
+        };
+        let mut events = calloop::EventLoop::<()>::try_new().unwrap();
+        events
+            .handle()
+            .insert_source(source, {
+                let window = window.clone();
+                move |_, _, _| window.scheduled_frame_fired()
+            })
+            .unwrap();
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        window.callbacks.borrow_mut().request_frame = Some(Box::new({
+            let requests = requests.clone();
+            let frame_loop = window.frame_loop.clone();
+            move |options| {
+                let mut state = state.borrow_mut();
+                assert!(!state.pending_viewport_commit);
+                requests.borrow_mut().push((state.bounds.size, options));
+                state.redraw_requested = false;
+                if requests.borrow().len() == 1 {
+                    // Fail the first presentation, then retry the same scene.
+                    state.presentation = state.presentation.failed();
+                    frame_loop.set(FrameLoop::PresentationFailed);
+                } else if options.require_presentation || options.force_render {
+                    state.presentation = PresentationState::Presented(state.bounds.size);
+                    frame_loop.set(FrameLoop::AwaitingCallback);
+                }
+            }
+        }));
+
+        let signal_at = Some(Instant::now());
+        window.frame_callback_fired(signal_at);
+        for (serial, width, height) in [(1, 1000, 704), (2, 600, 400), (3, 1000, 704)] {
+            window.handle_toplevel_event(xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states: vec![],
+            });
+            window.handle_xdg_surface_event(xdg_surface::Event::Configure { serial });
+        }
+        assert!(requests.borrow().is_empty());
+        assert!(window.state.borrow().pending_viewport_commit);
+        events.dispatch(Duration::ZERO, &mut ()).unwrap();
+        assert_eq!(
+            &*requests.borrow(),
+            &[(
+                size(px(1000.), px(704.)),
+                RequestFrameOptions {
+                    force_render: true,
+                    require_presentation: true,
+                    signal_at,
+                    signal_source: FrameRequestSource::NativeCallback,
+                }
+            )]
+        );
+        window.frame_callback_fired(None);
+        events.dispatch(Duration::ZERO, &mut ()).unwrap();
+        assert_eq!(requests.borrow()[1].0, size(px(1000.), px(704.)));
+        assert!(requests.borrow()[1].1.require_presentation);
+        window.frame_callback_fired(None);
+        events.dispatch(Duration::ZERO, &mut ()).unwrap();
+        events.dispatch(Duration::ZERO, &mut ()).unwrap();
+        assert_eq!(window.frame_loop.get(), FrameLoop::Parked);
+        assert_eq!(requests.borrow().len(), 3);
+        assert_eq!(requests.borrow()[2].1, RequestFrameOptions::default());
+
+        // A same-size hide/show still notifies the app, but must not bypass
+        // inactive frame pacing or schedule a separate draw for each change.
+        let visibility = Rc::new(RefCell::new(Vec::new()));
+        window.callbacks.borrow_mut().visibility_change = Some(Box::new({
+            let visibility = visibility.clone();
+            move |value| visibility.borrow_mut().push(value)
+        }));
+        let suspended = (xdg_toplevel::State::Suspended as u32)
+            .to_ne_bytes()
+            .to_vec();
+        for (serial, states) in [(4, suspended), (5, vec![])] {
+            window.handle_toplevel_event(xdg_toplevel::Event::Configure {
+                width: 1000,
+                height: 704,
+                states,
+            });
+            window.handle_xdg_surface_event(xdg_surface::Event::Configure { serial });
+        }
+        assert_eq!(
+            &*visibility.borrow(),
+            &[WindowVisibility::Hidden, WindowVisibility::Visible]
+        );
+        events.dispatch(Duration::ZERO, &mut ()).unwrap();
+        assert_eq!(requests.borrow().len(), 4);
+        let options = requests.borrow()[3].1;
+        assert!(options.force_render);
+        assert!(!options.require_presentation);
+        assert_eq!(options.signal_source, FrameRequestSource::LocalSchedule);
     }
 }
