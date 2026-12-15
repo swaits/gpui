@@ -12,7 +12,10 @@ pub use wgpu_canvas::{
     WgpuCanvasPassDescriptor, wgpu_canvas,
 };
 #[doc(hidden)]
-pub use wgpu_canvas::{CanvasPaintError, canvas_size, paint_wgpu_canvas};
+pub use wgpu_canvas::{
+    CanvasPaintError, CanvasTargets, canvas_size, clear_canvas, create_canvas_view,
+    paint_wgpu_canvas,
+};
 pub use wgpu_context::*;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 pub use wgpu_renderer::WgpuHeadlessRenderer;

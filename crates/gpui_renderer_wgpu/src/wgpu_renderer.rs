@@ -169,7 +169,7 @@ struct InstanceBindings {
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
-    polychrome_sprites: InstanceBinding,
+    polychrome_sprites: Option<InstanceBinding>,
     gpu_canvases: Option<InstanceBinding>,
 }
 
@@ -228,7 +228,7 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    canvases: crate::wgpu_canvas::CanvasTargets,
+    canvases: crate::CanvasTargets<wgpu::BindGroup>,
     /// Read by the headless renderer to create its render target.
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     target_format: wgpu::TextureFormat,
@@ -1500,7 +1500,11 @@ impl WgpuRendererCore {
                 &resources.queue,
                 &mut encoder,
                 self.max_texture_size,
-                |view| self.create_texture_bind_group("wgpu_canvas_bind_group", view),
+                |size, _| {
+                    let view = crate::create_canvas_view(&resources.device, size);
+                    let binding = self.create_texture_bind_group("wgpu_canvas_bind_group", &view);
+                    Ok((view, binding))
+                },
             );
         }
         let depth_view = &self
@@ -1631,8 +1635,11 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                        let Some(binding) = &instance_bindings.polychrome_sprites else {
+                            continue;
+                        };
                         self.draw_sprites(
-                            &instance_bindings.polychrome_sprites,
+                            binding,
                             texture_id,
                             &self.resources().pipelines.poly_sprites,
                             instance_range(range),
@@ -1646,14 +1653,18 @@ impl WgpuRendererCore {
                         let Some(binding) = &instance_bindings.gpu_canvases else {
                             continue;
                         };
+                        let mut bound = false;
                         for index in range {
-                            let Some(target) = canvases.get(&scene.gpu_canvases[index].id) else {
+                            let Some((target, _)) = canvases.get(&scene.gpu_canvases[index]) else {
                                 continue;
                             };
+                            if !bound {
+                                pass.set_pipeline(&self.resources().pipelines.poly_sprites);
+                                pass.set_bind_group(1, &binding.bind_group, &[]);
+                                bound = true;
+                            }
                             let instance = binding.first_instance + index as u32;
-                            pass.set_pipeline(&self.resources().pipelines.poly_sprites);
-                            pass.set_bind_group(1, &binding.bind_group, &[]);
-                            pass.set_bind_group(2, &target.bind_group, &[]);
+                            pass.set_bind_group(2, target, &[]);
                             pass.draw(0..4, instance..instance + 1);
                         }
                     }
@@ -1682,17 +1693,22 @@ impl WgpuRendererCore {
     }
 
     /// The sprites that draw the GPU canvases' targets, one per canvas in scene order.
-    fn canvas_sprites(&self, scene: &Scene) -> Vec<PolychromeSprite> {
+    fn canvas_sprites(&self, scene: &Scene) -> SmallVec<[PolychromeSprite; 1]> {
         // Instances are uploaded before the callbacks allocate their targets.
         // Repeated ids sample the texture sized by the first eligible occurrence.
-        let mut sizes = FxHashMap::default();
+        let mut sizes = (scene.gpu_canvases.len() > 1).then(FxHashMap::default);
         scene
             .gpu_canvases
             .iter()
             .map(|canvas| {
                 // Keep the scene index even when a skipped canvas shares a live id.
                 let (bounds, size) = canvas_size(canvas, self.max_texture_size)
-                    .map(|size| (canvas.bounds, *sizes.entry(&canvas.id).or_insert(size)))
+                    .map(|size| {
+                        let size = sizes
+                            .as_mut()
+                            .map_or(size, |sizes| *sizes.entry(&canvas.id).or_insert(size));
+                        (canvas.bounds, size)
+                    })
                     .unwrap_or_default();
                 PolychromeSprite {
                     order: canvas.order,
@@ -1784,11 +1800,15 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.subpixel_sprites,
             )?,
-            polychrome_sprites: self.write_instance_binding(
-                "polychrome_sprites_bind_group",
-                instance_offset,
-                &scene.polychrome_sprites,
-            )?,
+            polychrome_sprites: if scene.polychrome_sprites.is_empty() {
+                None
+            } else {
+                Some(self.write_instance_binding(
+                    "polychrome_sprites_bind_group",
+                    instance_offset,
+                    &scene.polychrome_sprites,
+                )?)
+            },
             gpu_canvases: if scene.gpu_canvases.is_empty() {
                 None
             } else {
@@ -3369,8 +3389,10 @@ mod tests {
             };
             let at = |side: f32| scene([canvas("a", bounds(0., 0., side), &paint).into()]);
 
-            renderer.render_scene(&at(16.), device_size(32, 32))?;
-            renderer.render_scene(&at(16.), device_size(32, 32))?;
+            let single = at(16.);
+            renderer.render_scene(&single, device_size(32, 32))?;
+            assert!(!renderer.core.canvas_sprites(&single).spilled());
+            renderer.render_scene(&single, device_size(32, 32))?;
             renderer.render_scene(&at(10.), device_size(32, 32))?;
             assert_eq!(
                 *calls.borrow(),
@@ -3569,9 +3591,39 @@ mod tests {
             assert_eq!(rgb(&image, 2, 2), [0, 0, 0]);
             assert_eq!(rgb(&image, 12, 4), [0, 255, 0]);
             assert_eq!(rgb(&image, 26, 4), [0, 255, 0]);
+            let targets = &renderer.core.canvases;
+            assert!(targets.get(&frame.gpu_canvases[0]).is_none());
+            assert!(targets.get(&frame.gpu_canvases[1]).is_none());
+            let mut invalid = frame.gpu_canvases[2].clone();
+            invalid.bounds.size.width = f32::NAN.into();
+            assert!(targets.get(&invalid).is_none());
             let sprites = renderer.core.canvas_sprites(&frame);
             assert_eq!(sprites[2].tile.bounds.size, device_size(8, 8));
             assert_eq!(sprites[3].tile.bounds.size, device_size(8, 8));
+            Ok(())
+        }
+
+        #[test]
+        fn a_failed_resize_neither_shows_the_old_target_nor_retries_a_duplicate()
+        -> anyhow::Result<()> {
+            let renderer = WgpuHeadlessRenderer::new()?;
+            let gpu = renderer.core.resources();
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let mut targets = crate::CanvasTargets::default();
+            let paint = wgpu_canvas("a", |_| {}).into_element().paint_callback();
+            let small = canvas("a", bounds(0., 0., 4.), &paint);
+            let large = canvas("a", bounds(0., 0., 8.), &paint);
+            let create = |size, _: &mut wgpu::CommandEncoder| {
+                anyhow::ensure!(size == device_size(4, 4), "simulated allocation failure");
+                Ok((crate::create_canvas_view(&gpu.device, size), ()))
+            };
+            let mut record = |canvases: &[GpuCanvas]| {
+                targets.paint(canvases, &gpu.device, &gpu.queue, &mut encoder, 16, create);
+                targets.get(&small).is_some()
+            };
+            assert!(record(std::slice::from_ref(&small)));
+            assert!(!record(&[large, small.clone()]));
+            assert!(record(std::slice::from_ref(&small)));
             Ok(())
         }
 

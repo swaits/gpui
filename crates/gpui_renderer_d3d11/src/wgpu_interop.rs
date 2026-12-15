@@ -17,7 +17,6 @@
 //!   resource must be in when another API uses it.
 
 use std::{
-    collections::{HashMap, HashSet},
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::pin,
@@ -27,8 +26,8 @@ use std::{
 
 use crate::directx_renderer::DirectXRendererDevices;
 use anyhow::{Context as _, Result, anyhow};
-use gpui::{DevicePixels, GlobalElementId, GpuCanvas, Size};
-use gpui_renderer_wgpu::{CANVAS_FORMAT, canvas_size, paint_wgpu_canvas};
+use gpui::{DevicePixels, GpuCanvas, Size};
+use gpui_renderer_wgpu::{CANVAS_FORMAT, CanvasTargets, canvas_size, clear_canvas};
 use windows::{
     Win32::{
         Foundation::{GENERIC_ALL, HANDLE, LUID},
@@ -58,18 +57,10 @@ struct SharedFence {
     d3d11: ID3D11Fence,
 }
 
-struct CanvasTarget {
-    size: Size<DevicePixels>,
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    srv: ID3D11ShaderResourceView,
-    depth_stencil: Option<wgpu::TextureView>,
-}
-
 /// The wgpu device and the shared textures and fences of one renderer.
 pub(crate) struct WgpuInterop {
     /// One per canvas painted this frame, keyed by the full element id path.
-    targets: HashMap<GlobalElementId, CanvasTarget>,
+    targets: CanvasTargets<ID3D11ShaderResourceView>,
     // Keep both shared fences alive as we drop our queue and device references.
     queue: wgpu::Queue,
     device: wgpu::Device,
@@ -123,16 +114,16 @@ impl WgpuInteropState {
         }
     }
 
-    /// The view and size of the texture painted this frame for `id`.
+    /// The view and size of the texture painted this frame for `canvas`.
     pub(crate) fn view(
         &self,
-        id: &GlobalElementId,
+        canvas: &GpuCanvas,
     ) -> Option<(ID3D11ShaderResourceView, Size<DevicePixels>)> {
         let Self::Ready(interop) = self else {
             return None;
         };
-        let target = interop.targets.get(id)?;
-        Some((target.srv.clone(), target.size))
+        let (srv, size) = interop.targets.get(canvas)?;
+        Some((srv.clone(), size))
     }
 }
 
@@ -193,25 +184,20 @@ impl WgpuInterop {
             read,
             written_value: 0,
             read_value: 0,
-            targets: HashMap::new(),
+            targets: CanvasTargets::default(),
         })
     }
 
     /// Calls each canvas's paint once (the first eligible occurrence), submits them in one go and
     /// orders them on the GPU between the last frame's D3D11 reads and this frame's.
     fn paint(&mut self, canvases: &[GpuCanvas]) -> Result<()> {
-        let mut ids = HashSet::new();
         let limit = self.device.limits().max_texture_dimension_2d;
-        let first: Vec<_> = canvases
+        if !canvases
             .iter()
-            .filter_map(|canvas| {
-                let size = canvas_size(canvas, limit)?;
-                ids.insert(&canvas.id).then_some((canvas, size))
-            })
-            .collect();
-        // Freed at once: each API holds its own reference until its GPU work is done.
-        self.targets.retain(|id, _| ids.contains(id));
-        if !first.is_empty() {
+            .any(|canvas| canvas_size(canvas, limit).is_some())
+        {
+            self.targets.clear();
+        } else {
             self.read_value += 1;
             // SAFETY: both views refer to the same live fence. Flush the signal after
             // earlier reads before queuing a wait on the borrowed DX12 queue.
@@ -227,21 +213,20 @@ impl WgpuInterop {
 
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut encoder = self.device.create_command_encoder(&Default::default());
-            for (canvas, size) in first {
-                if let Err(error) = self.paint_one(canvas, size, &mut encoder) {
-                    log::error!("wgpu_canvas {}: {error:#}", canvas.id);
-                    self.targets.remove(&canvas.id);
-                }
-            }
-            // PRESENT is D3D12_RESOURCE_STATE_COMMON: what D3D11 may sample a shared resource in.
-            encoder.transition_resources(
-                std::iter::empty(),
-                self.targets.values().map(|target| wgpu::TextureTransition {
-                    texture: &target.texture,
-                    selector: None,
-                    state: wgpu::TextureUses::PRESENT,
-                }),
+            let mut targets = std::mem::take(&mut self.targets);
+            targets.paint(
+                canvases,
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                limit,
+                |size, encoder| {
+                    let (view, srv) = self.create_target(size)?;
+                    clear_canvas(encoder, &view);
+                    Ok((view, srv))
+                },
             );
+            targets.transition_to_present(&mut encoder);
             // A destroyed device can reject submission silently. A successful raw
             // Signal alone would not prove the PRESENT transitions were scheduled.
             self.queue
@@ -261,6 +246,7 @@ impl WgpuInterop {
                     .Signal(&self.written.d3d12, self.written_value)?;
                 self.context.Wait(&self.written.d3d11, self.written_value)?;
             }
+            self.targets = targets;
         }
         // Lets wgpu reclaim finished work, without waiting.
         self.device.poll(wgpu::PollType::Poll)?;
@@ -271,50 +257,10 @@ impl WgpuInterop {
         Ok(())
     }
 
-    fn paint_one(
-        &mut self,
-        canvas: &GpuCanvas,
+    fn create_target(
+        &self,
         size: Size<DevicePixels>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<()> {
-        let new_target = self
-            .targets
-            .get(&canvas.id)
-            .is_none_or(|target| target.size != size);
-        if new_target {
-            let target = self.create_target(size)?;
-            self.targets.insert(canvas.id.clone(), target);
-        }
-        let target = self.targets.get_mut(&canvas.id).context("canvas target")?;
-        if new_target {
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("gpui_wgpu_canvas_clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-        }
-        paint_wgpu_canvas(
-            canvas,
-            &self.device,
-            &self.queue,
-            encoder,
-            &target.view,
-            size,
-            new_target,
-            &mut target.depth_stencil,
-        )?;
-        Ok(())
-    }
-
-    fn create_target(&self, size: Size<DevicePixels>) -> Result<CanvasTarget> {
+    ) -> Result<(wgpu::TextureView, ID3D11ShaderResourceView)> {
         let (width, height) = (size.width.0 as u32, size.height.0 as u32);
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -397,13 +343,7 @@ impl WgpuInterop {
             )
         };
         let view = texture.create_view(&Default::default());
-        Ok(CanvasTarget {
-            size,
-            texture,
-            view,
-            srv,
-            depth_stencil: None,
-        })
+        Ok((view, srv))
     }
 }
 

@@ -1,9 +1,6 @@
 use crate::metal_atlas::MetalAtlas;
 #[cfg(feature = "wgpu")]
-use crate::{
-    canvas_frame::paint_frame,
-    metal_canvas::{MetalCanvas, MetalCanvasDevice},
-};
+use crate::metal_canvas::{MetalCanvasDevice, MetalTexture};
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -13,12 +10,9 @@ use gpui::{
     ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(feature = "wgpu")]
-use gpui::{
-    AtlasTextureKind, AtlasTile, Corners, GlobalElementId, GpuCanvas, PolychromeSprite, TileId,
-    point,
-};
+use gpui::{AtlasTextureKind, AtlasTile, Corners, GpuCanvas, PolychromeSprite, TileId, point};
 #[cfg(feature = "wgpu")]
-use gpui_util::collections::FxHashMap;
+use gpui_renderer_wgpu::CanvasTargets;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
@@ -164,7 +158,7 @@ pub struct MetalRenderer {
     canvas_device: Option<MetalCanvasDevice>,
     /// The textures of the canvases painted in the last frame, by element id.
     #[cfg(feature = "wgpu")]
-    canvases: FxHashMap<GlobalElementId, MetalCanvas>,
+    canvases: CanvasTargets<MetalTexture>,
 }
 
 impl MetalRenderer {
@@ -436,7 +430,7 @@ impl MetalRenderer {
             #[cfg(feature = "wgpu")]
             canvas_device: None,
             #[cfg(feature = "wgpu")]
-            canvases: FxHashMap::default(),
+            canvases: CanvasTargets::default(),
         })
     }
 
@@ -500,13 +494,17 @@ impl MetalRenderer {
         } else {
             self.canvas_device().and_then(|gpu| {
                 gpu.submit(|encoder| {
-                    paint_frame(
-                        &mut targets,
+                    targets.paint(
                         canvases,
-                        gpu,
                         gpu.device(),
                         gpu.queue(),
                         encoder,
+                        gpu.device().limits().max_texture_dimension_2d,
+                        |size, encoder| {
+                            let (view, metal) = gpu.create_target(size)?;
+                            gpui_renderer_wgpu::clear_canvas(encoder, &view);
+                            Ok((view, metal))
+                        },
                     )
                 })
             })
@@ -1063,8 +1061,7 @@ impl MetalRenderer {
                     // Without `wgpu` no callback type exists, so nothing is drawn.
                     #[cfg(feature = "wgpu")]
                     for canvas in &scene.gpu_canvases[_range] {
-                        let target = self.canvases.get(&canvas.id);
-                        if let Some(texture) = target.and_then(MetalCanvas::metal_texture) {
+                        if let Some((texture, _)) = self.canvases.get(canvas) {
                             self.draw_canvas(
                                 texture,
                                 canvas.bounds,

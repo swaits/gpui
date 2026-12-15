@@ -2,7 +2,7 @@
 //!
 //! [`MetalCanvasDevice`] is a wgpu device and queue built on the renderer's
 //! own `MTLDevice` and `MTLCommandQueue`, so wgpu and GPUI submit to one queue.
-//! A [`MetalCanvas`] retains the Metal texture of a wgpu view without a copy.
+//! GPUI retains the Metal texture of a wgpu view without a copy.
 //!
 //! Synchronization: the texture is allocated by Metal with the default
 //! (tracked) hazard mode, and both sides commit to the same queue. Metal
@@ -10,10 +10,9 @@
 //! one queue by commit order. GPUI submits the canvas pass before the frame
 //! that samples it, and subsequent canvas writes follow that frame's reads.
 
-use crate::canvas_frame::CanvasTexture;
 use anyhow::{Context as _, Result};
 use gpui::{DevicePixels, Size};
-use gpui_renderer_wgpu::CANVAS_FORMAT;
+use gpui_renderer_wgpu::create_canvas_view;
 use objc2::{Message as _, rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCommandQueue, MTLDevice, MTLTexture};
 use wgpu::hal::{Adapter as _, Queue as _, metal as hal_metal};
@@ -138,103 +137,57 @@ impl MetalCanvasDevice {
             .context("polling the canvas device")?;
         Ok(())
     }
-}
 
-struct Target {
-    size: Size<DevicePixels>,
-    metal: Retained<ProtocolObject<dyn MTLTexture>>,
-    view: wgpu::TextureView,
-    depth_stencil: Option<wgpu::TextureView>,
-    device: wgpu::Device,
-}
-
-/// One texture that wgpu draws into and the Metal renderer composites.
-#[derive(Default)]
-pub(crate) struct MetalCanvas {
-    target: Option<Target>,
-}
-
-impl MetalCanvas {
-    /// The texture to composite after a successful canvas submission.
-    pub(crate) fn metal_texture(&self) -> Option<&ProtocolObject<dyn MTLTexture>> {
-        self.target.as_ref().map(|target| &*target.metal)
-    }
-
-    fn allocate(gpu: &MetalCanvasDevice, size: Size<DevicePixels>) -> Result<Target> {
-        let max = gpu.device.limits().max_texture_dimension_2d;
+    pub(crate) fn create_target(
+        &self,
+        size: Size<DevicePixels>,
+    ) -> Result<(wgpu::TextureView, MetalTexture)> {
+        let max = self.device.limits().max_texture_dimension_2d;
         let (width, height) = (size.width.0, size.height.0);
         anyhow::ensure!(
             width > 0 && height > 0 && width as u32 <= max && height as u32 <= max,
             "canvas size {width}x{height} is outside 1..={max}"
         );
-        let (width, height) = (width as u32, height as u32);
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("GPUI Metal canvas texture"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: CANVAS_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
+        let view = create_canvas_view(&self.device, size);
         // SAFETY: RGBA8 is single-plane. Retain its tracked, shader-readable
         // texture under the guard, never destroy it, and sample only on the
         // shared queue after a successful submit. The view owns the wgpu texture.
-        let metal = unsafe { texture.as_hal::<hal_metal::Api>() }
+        let metal = unsafe { view.texture().as_hal::<hal_metal::Api>() }
             .context("accessing the canvas texture")?
             .raw_handle()
             .retain();
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(Target {
-            size,
-            metal,
-            view,
-            depth_stencil: None,
-            device: gpu.device.clone(),
-        })
+        Ok((view, metal))
     }
 }
 
-impl CanvasTexture for MetalCanvas {
-    type Gpu = MetalCanvasDevice;
-
-    fn resize(&mut self, gpu: &MetalCanvasDevice, size: Size<DevicePixels>) -> Result<bool> {
-        if self
-            .target
-            .as_ref()
-            .is_some_and(|target| target.size == size && target.device == gpu.device)
-        {
-            return Ok(false);
-        }
-        self.target = None;
-        self.target = Some(Self::allocate(gpu, size)?);
-        Ok(true)
-    }
-
-    fn attachments(&mut self) -> Option<(&wgpu::TextureView, &mut Option<wgpu::TextureView>)> {
-        self.target
-            .as_mut()
-            .map(|target| (&target.view, &mut target.depth_stencil))
-    }
-}
+pub(crate) type MetalTexture = Retained<ProtocolObject<dyn MTLTexture>>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{canvas_frame::clear, metal_renderer::MetalRenderer};
+    use crate::metal_renderer::MetalRenderer;
     use gpui::{BgraImage, Bounds, ContentMask, Corners, ScaledPixels, point, size};
+    use gpui_renderer_wgpu::{CANVAS_FORMAT, clear_canvas};
     use objc2_metal::{
         MTLCommandBuffer as _, MTLHazardTrackingMode, MTLResource as _, MTLStorageMode,
         MTLTextureUsage,
     };
 
+    #[derive(Default)]
+    struct MetalCanvas {
+        target: Option<(
+            wgpu::Device,
+            Size<DevicePixels>,
+            wgpu::TextureView,
+            MetalTexture,
+        )>,
+    }
+
     impl MetalCanvas {
+        fn metal_texture(&self) -> Option<&ProtocolObject<dyn MTLTexture>> {
+            self.target.as_ref().map(|(_, _, _, texture)| &**texture)
+        }
+
         /// Records `paint` against the canvas texture at `size` (physical pixels) and
         /// submits it to the shared queue. The texture is allocated, and cleared, once
         /// per size.
@@ -251,16 +204,23 @@ mod tests {
                 wgpu::TextureFormat,
             ),
         ) -> Result<()> {
-            let mut canvas = std::mem::take(self);
-            let new_target = canvas.resize(gpu, size)?;
-            let (view, _) = canvas.attachments().context("canvas target")?;
+            let mut target = self
+                .target
+                .take()
+                .filter(|(device, old_size, _, _)| device == &gpu.device && *old_size == size);
+            let new_target = target.is_none();
+            if new_target {
+                let (view, metal) = gpu.create_target(size)?;
+                target = Some((gpu.device.clone(), size, view, metal));
+            }
+            let (_, _, view, _) = target.as_ref().context("canvas target")?;
             gpu.submit(|encoder| {
                 if new_target {
-                    clear(encoder, view);
+                    clear_canvas(encoder, view);
                 }
                 paint(&gpu.device, &gpu.queue, encoder, view, size, CANVAS_FORMAT);
             })?;
-            *self = canvas;
+            self.target = target;
             Ok(())
         }
     }
