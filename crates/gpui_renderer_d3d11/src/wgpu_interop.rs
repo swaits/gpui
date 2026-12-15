@@ -25,8 +25,8 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use gpui::{DevicePixels, GlobalElementId, GpuCanvas, ScaledPixels, Size};
-use gpui_renderer_wgpu::{CANVAS_FORMAT, paint_wgpu_canvas};
+use gpui::{DevicePixels, GlobalElementId, GpuCanvas, Size};
+use gpui_renderer_wgpu::{CANVAS_FORMAT, canvas_size, paint_wgpu_canvas};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, GENERIC_ALL, HANDLE, LUID},
@@ -198,13 +198,17 @@ impl WgpuInterop {
         })
     }
 
-    /// Calls each canvas's paint once (the first, for a repeated id), submits them in one go and
+    /// Calls each canvas's paint once (the first eligible occurrence), submits them in one go and
     /// orders them on the GPU between the last frame's D3D11 reads and this frame's.
     fn paint(&mut self, canvases: &[GpuCanvas]) -> Result<()> {
         let mut ids = HashSet::new();
-        let first: Vec<&GpuCanvas> = canvases
+        let limit = self.device.limits().max_texture_dimension_2d;
+        let first: Vec<_> = canvases
             .iter()
-            .filter(|canvas| ids.insert(&canvas.id))
+            .filter_map(|canvas| {
+                let size = canvas_size(canvas, limit)?;
+                ids.insert(&canvas.id).then_some((canvas, size))
+            })
             .collect();
         // Freed at once: each API holds its own reference until its GPU work is done.
         self.targets.retain(|id, _| ids.contains(id));
@@ -227,8 +231,8 @@ impl WgpuInterop {
 
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut encoder = self.device.create_command_encoder(&Default::default());
-            for canvas in first {
-                if let Err(error) = self.paint_one(canvas, &mut encoder) {
+            for (canvas, size) in first {
+                if let Err(error) = self.paint_one(canvas, size, &mut encoder) {
                     log::error!("wgpu_canvas {}: {error:#}", canvas.id);
                     self.targets.remove(&canvas.id);
                 }
@@ -267,11 +271,12 @@ impl WgpuInterop {
         Ok(())
     }
 
-    fn paint_one(&mut self, canvas: &GpuCanvas, encoder: &mut wgpu::CommandEncoder) -> Result<()> {
-        let size = canvas_size(
-            canvas.bounds.size,
-            self.device.limits().max_texture_dimension_2d,
-        );
+    fn paint_one(
+        &mut self,
+        canvas: &GpuCanvas,
+        size: Size<DevicePixels>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<()> {
         let new_target = self
             .targets
             .get(&canvas.id)
@@ -445,18 +450,6 @@ fn adapter_luid(adapter: &wgpu::Adapter) -> Option<LUID> {
         .map(|desc| desc.AdapterLuid)
 }
 
-/// The canvas's size in physical pixels, at least 1 and no longer than a texture side can be. A
-/// longer canvas is drawn stretched from the largest texture.
-fn canvas_size(size: Size<ScaledPixels>, max_side: u32) -> Size<DevicePixels> {
-    let side = |length: ScaledPixels| {
-        DevicePixels((length.0.round().max(1.0) as u32).min(max_side) as i32)
-    };
-    Size {
-        width: side(size.width),
-        height: side(size.height),
-    }
-}
-
 /// wgpu-core resolves its adapter and device futures at once; this polls one exactly once.
 fn ready<T>(future: impl Future<Output = T>) -> Result<T> {
     match pin!(future).poll(&mut TaskContext::from_waker(Waker::noop())) {
@@ -626,20 +619,6 @@ mod tests {
         );
         let other: Vec<bool> = second.borrow().iter().map(|(_, new)| *new).collect();
         assert_eq!(other, [true, false, false, false, false]);
-    }
-
-    #[test]
-    fn sizes_are_kept_within_a_texture() {
-        let size = |w, h| Size {
-            width: ScaledPixels(w),
-            height: ScaledPixels(h),
-        };
-        let pixels = |w, h| Size {
-            width: DevicePixels(w),
-            height: DevicePixels(h),
-        };
-        assert_eq!(canvas_size(size(0.0, -3.0), 8192), pixels(1, 1));
-        assert_eq!(canvas_size(size(100_000.0, 4.6), 8192), pixels(8192, 5));
     }
 
     #[test]
