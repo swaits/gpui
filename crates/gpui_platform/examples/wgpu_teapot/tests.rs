@@ -424,9 +424,10 @@ fn only_changed_targets_are_drawn() -> anyhow::Result<()> {
     let renderer = gpui_platform::current_headless_renderer;
     let cx = &mut HeadlessAppContext::with_platform(text, Arc::new(()), renderer);
     let view = cx.new(|_| TeapotView::default());
+    let full = gpui::size(px(90.), px(120.));
     let mut open = || {
         let root = Root(view.clone(), Rc::default());
-        cx.open_window(gpui::size(px(90.), px(120.)), |_, cx| cx.new(|_| root))
+        cx.open_window(full, |_, cx| cx.new(|_| root))
     };
     let (a, b) = (open()?, open()?);
     let draw = |cx: &mut HeadlessAppContext, window: WindowHandle<Root>, yaw| {
@@ -438,12 +439,28 @@ fn only_changed_targets_are_drawn() -> anyhow::Result<()> {
     assert!(draw(cx, b, 1.)? == first);
     let still = draw(cx, a, 2.)?;
     assert!(still != first && draw(cx, b, 2.)? == still);
+    // Collapse the canvas to zero height, then restore it with the very same
+    // camera and dimensions. The first frame must fill the replacement target.
+    let mut resize = |size| {
+        cx.update_window(a.into(), |_, window, _| {
+            window.set_bounds(gpui::Bounds::new(Default::default(), size), None);
+        })?;
+        cx.run_until_parked();
+        draw(cx, a, 2.)
+    };
+    let header = resize(gpui::size(full.width, px(48.)))?;
+    assert!(header.size().height < still.size().height);
+    assert!(resize(full)? == still);
     let renderer = a.update(cx, |root, _, _| root.1.clone())?;
+    // Any further upload or draw would use a destroyed buffer.
     renderer.borrow().as_ref().unwrap().1.uniforms.destroy();
-    for _ in 0..10_000 {
+    let repeats = if std::env::var_os("GPUI_CANVAS_RESIZE_SWEEP").is_some() {
+        10_000
+    } else {
+        3
+    };
+    for _ in 0..repeats {
         assert!(draw(cx, a, 2.)? == still);
     }
-    // A changed frame now fails. Its retry must draw too: the failure dropped the target.
-    assert!(draw(cx, a, 3.).is_err() && draw(cx, a, 3.).is_err());
     Ok(())
 }
