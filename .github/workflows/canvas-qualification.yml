@@ -1,71 +1,83 @@
-name: Canvas platform qualification
+name: Verify Windows canvas rendering
 on:
   push:
     branches: [wgpu-canvas-validation]
 permissions:
   contents: read
-concurrency:
-  group: canvas-qualification-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  platform:
+  rendering:
     if: github.repository == 'swaits/gpui'
-    uses: ./.github/workflows/platform.yml
-    with:
-      linux: true
-      freebsd: true
-      windows: true
-      web: true
-      ios: false
-
-  apple:
-    if: github.repository == 'swaits/gpui'
-    name: Canvas on ${{ matrix.platform }}
-    runs-on: macos-26
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macOS
-            sdk: macosx
-          - platform: iOS simulator
-            sdk: iphonesimulator
+    runs-on: windows-2022
+    timeout-minutes: 45
     env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-    defaults:
-      run:
-        shell: bash
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
-      - name: Prepare Metal
-        env:
-          SDK: ${{ matrix.sdk }}
+      - uses: ./.github/actions/ci-setup
+      - name: Check the original examples independently and together
+        shell: bash
         run: |
-          if ! xcrun --sdk "$SDK" metal --version; then
-            xcodebuild -downloadComponent MetalToolchain
-            xcrun --sdk "$SDK" metal --version
-          fi
-      - name: Run Metal pixel tests and platform canvas tests
-        if: matrix.sdk == 'macosx'
+          set -eu -o pipefail
+          failed=0
+          run_example() {
+            echo "::group::$*"
+            cargo test --locked -p gpui_platform --features wgpu,test-support --example "$@" || failed=1
+            echo "::endgroup::"
+          }
+          run_example wgpu_teapot tests::phone_frame -- --nocapture
+          run_example wgpu_teapot tests::only_changed -- --nocapture
+          run_example wgpu_teapot -- --nocapture --test-threads=1
+          run_example wgpu_teapot -- --nocapture
+          run_example wgpu_triangle -- --nocapture
+          run_example wgpu_views -- --nocapture
+          exit "$failed"
+      - name: Locate the last operation and compare attachment policies
+        if: failure()
+        shell: bash
         run: |
-          cargo test --locked -p gpui_renderer_metal --features wgpu,test-support --lib metal_canvas::tests:: | tee "$RUNNER_TEMP/metal.log"
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/metal.log"
-          cargo test --locked --no-fail-fast -p gpui_platform --features wgpu,test-support --test wgpu_canvas --test wgpu_canvas_edges --example wgpu_teapot --example wgpu_triangle --example wgpu_views | tee "$RUNNER_TEMP/canvas.log"
-          # Two integration suites and three example suites, none of them empty.
-          test "$(grep -Ec '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' "$RUNNER_TEMP/canvas.log")" -eq 5
-      - name: Check iOS builds and run Metal pixel tests in the booted simulator
-        if: matrix.sdk == 'iphonesimulator'
+          set -eu -o pipefail
+          t=crates/gpui_platform/examples/wgpu_teapot
+          c=crates/gpui_renderer_wgpu/src/wgpu_canvas.rs
+          d=crates/gpui_renderer_d3d11/src/wgpu_interop.rs
+          sed -i '/fn phone_frame_contains/a\    eprintln!("Stage phone start");
+          /fn only_changed_targets_are_drawn/a\    eprintln!("Stage retained start");
+          /let mut cx = HeadlessAppContext/i\    eprintln!("Stage phone text init");
+          /cx.text_system()/i\    eprintln!("Stage add fonts");
+          /let text = gpui_platform::current_text_system()/a\    eprintln!("Stage retained text init");
+          /let view = cx.new/i\    eprintln!("Stage context ready");
+          /let (a, b) = (open()/a\    eprintln!("Stage windows ready");
+          /cx.update_window(window.into()/i\        eprintln!("Stage draw");
+          /cx.capture_screenshot(window.into())/i\        eprintln!("Stage capture");
+          /uniforms.destroy()/i\    eprintln!("Stage destroy");
+          /let mut glaze/i\    eprintln!("Stage screenshot acquired");' "$t/tests.rs"
+          sed -i '/targets.paint(/i\            eprintln!("Stage record");
+          /self.submit(encoder, scope)?;/i\            eprintln!("Stage submit");
+          /self.submit(encoder, scope)?;/a\            eprintln!("Stage submitted");
+          /self.context.Wait(/a\                eprintln!("Stage wait queued");' "$d"
+          variant() {
+            echo "::group::Test variant $1"
+            cargo test --locked -p gpui_platform --features wgpu,test-support --example wgpu_teapot tests::phone_frame -- --nocapture || echo "Phone failed in $1"
+            cargo test --locked -p gpui_platform --features wgpu,test-support --example wgpu_teapot tests::only_changed -- --nocapture || echo "Retained failed in $1"
+            echo "::endgroup::"
+          }
+          variant instrumented
+          sed -i 's/wgpu::StoreOp::Discard/wgpu::StoreOp::Store/g' "$t/renderer.rs"
+          variant store-depth
+          sed -i 's/wgpu::StoreOp::Discard/wgpu::StoreOp::Store/g' "$c"
+          variant store-both
+          git restore "$t/renderer.rs"
+          sed -i 's/const SAMPLES: u32 = 4;/const SAMPLES: u32 = 1;/; s/multisampled: Some(\&targets.color)/multisampled: None/' "$t/renderer.rs"
+          variant single-sample
+          git restore "$t/renderer.rs" "$c"
+          sed -i '/\.uniforms.destroy();/d' "$t/tests.rs"
+          variant keep-uniform
+      - name: Check for reported faulting modules
+        if: failure()
+        shell: pwsh
         run: |
-          rustup target add aarch64-apple-ios-sim aarch64-apple-ios
-          cargo check --locked -p gpui_platform --features wgpu --target aarch64-apple-ios-sim --target aarch64-apple-ios
-          smoke=.github/scripts/ios-simulator-smoke.sh
-          grep -Fq 'build-simulator.sh --locked' "$smoke"
-          grep -Fq 'cargo test --locked -p gpui_platform_ios --target' "$smoke"
-          sed 's/build-simulator.sh --locked/build-simulator.sh --locked --features wgpu/;s/-p gpui_platform_ios --target/-p gpui_platform_ios --features wgpu --target/' "$smoke" > "$RUNNER_TEMP/ios-simulator-smoke.sh"
-          # Run a file: a child that reads stdin would swallow the rest of a piped script.
-          bash "$RUNNER_TEMP/ios-simulator-smoke.sh"
+          Get-WinEvent -FilterHashtable @{ LogName='Application'; Id=1000; StartTime=(Get-Date).AddMinutes(-45) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Properties[0].Value -like 'wgpu_*.exe' } |
+            ForEach-Object { "App $($_.Properties[0].Value) Module $($_.Properties[3].Value) Exception $($_.Properties[6].Value)" }
