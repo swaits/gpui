@@ -732,18 +732,24 @@ impl WaylandWindowState {
         scale
     }
 
-    /// `draw` returns whether it attached a buffer. The buffer scale may change only with one:
-    /// compositors disconnect a client that commits a buffer that isn't a multiple of it.
-    fn present(&mut self, draw: impl FnOnce(&mut Self) -> bool) -> bool {
-        let buffer_scale = match self.globals.fractional_scale_manager {
-            Some(_) => 1, // The viewport does the scaling.
-            None => self.scale as i32,
+    /// `draw` gets the buffer size and returns whether it attached a buffer. The buffer scale may
+    /// change only with one: compositors disconnect a client that commits a buffer that isn't a
+    /// multiple of it.
+    fn present(
+        &mut self,
+        max_texture_size: u32,
+        draw: impl FnOnce(&mut Self, Size<DevicePixels>) -> bool,
+    ) -> bool {
+        let size = self.bounds.to_device_pixels(self.scale).size;
+        let (size, buffer_scale) = match self.viewport {
+            Some(_) => (size, 1), // The viewport does the scaling.
+            None => scaled_buffer(size, self.scale as i32, max_texture_size as i32),
         };
         let scale_changed = buffer_scale != self.buffer_scale;
         if scale_changed {
             self.surface.set_buffer_scale(buffer_scale);
         }
-        let presented = draw(self);
+        let presented = draw(self, size);
         if presented {
             self.buffer_scale = buffer_scale;
             self.pending_viewport_commit = false;
@@ -763,6 +769,14 @@ impl WaylandWindowState {
             WindowDecorations::Client => self.client_inset.unwrap_or(px(0.0)),
         }
     }
+}
+
+/// Returns the buffer size and scale for a surface without a viewport. Trims the size, by less
+/// than a logical pixel unless it is over the limit, to a multiple of the scale.
+fn scaled_buffer(size: Size<DevicePixels>, scale: i32, limit: i32) -> (Size<DevicePixels>, i32) {
+    let scale = scale.min(limit).max(1);
+    let fit = |pixels: DevicePixels| DevicePixels(pixels.0.min(limit).max(scale) / scale * scale);
+    (size.map(fit), scale)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2142,10 +2156,11 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        let presented = state.present(|state| {
+        let max_texture_size = renderer.max_texture_size();
+        let presented = state.present(max_texture_size, |state, size| {
             state.renderer.as_mut().is_some_and(|renderer| {
                 // A burst of configures needs one swapchain, sized for the frame we present.
-                renderer.update_drawable_size(state.bounds.to_device_pixels(state.scale).size);
+                renderer.update_drawable_size(size);
                 let presented = renderer.draw(scene);
                 state.redraw_requested |= renderer.needs_redraw();
                 presented
@@ -2837,6 +2852,7 @@ mod frame_tests {
     use super::*;
     use std::{io::Read, os::unix::net::UnixStream, time::Duration};
     use wayland_client::protocol::{wl_compositor, wl_registry};
+    use wayland_protocols::wp::viewporter::client::wp_viewporter;
 
     // Use real event handlers and the frame ping, with inert protocol objects
     // in place of the compositor's.
@@ -3017,6 +3033,8 @@ mod frame_tests {
         assert_eq!(options.signal_source, FrameRequestSource::LocalSchedule);
     }
 
+    const MAX_TEXTURE_SIZE: u32 = 16384;
+
     struct Registry;
     impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for Registry {
         fn event(
@@ -3035,6 +3053,7 @@ mod frame_tests {
     fn window_on_wire(
         cx: &gpui::TestAppContext,
         surface_version: u32,
+        viewporter: bool,
         present: Rc<Cell<bool>>,
     ) -> (
         WaylandWindowStatePtr,
@@ -3052,6 +3071,10 @@ mod frame_tests {
                 registry.bind(1, surface_version, &qh, ());
             state.surface = compositor.create_surface(&qh, ());
             state.globals.compositor = compositor;
+            state.viewport = viewporter.then(|| {
+                let viewporter: wp_viewporter::WpViewporter = registry.bind(2, 1, &qh, ());
+                viewporter.get_viewport(&state.surface, &qh, ())
+            });
             state.presentation = PresentationState::Unpresented;
             state.scale = 1.;
             state.bounds.size = size(px(601.), px(401.));
@@ -3065,11 +3088,13 @@ mod frame_tests {
                 // An unfocused window may otherwise throttle the frame.
                 assert!(unpresented || options.require_presentation);
                 state.redraw_requested = false;
-                let presented = state.present(|state| {
+                let presented = state.present(MAX_TEXTURE_SIZE, |state, buffer| {
                     if present.get() {
                         // A null buffer whose offset carries its size to the test.
-                        let buffer = state.bounds.to_device_pixels(state.scale).size;
-                        state.surface.attach(None, buffer.width.0, buffer.height.0);
+                        let limit = MAX_TEXTURE_SIZE as i32;
+                        // The renderer clamps the swapchain to the device limit.
+                        let buffer = buffer.map(|pixels| pixels.0.clamp(1, limit));
+                        state.surface.attach(None, buffer.width, buffer.height);
                         state.surface.commit();
                     }
                     present.get()
@@ -3101,7 +3126,10 @@ mod frame_tests {
             .chunks_exact(4)
             .map(|word| u32::from_ne_bytes(word.try_into().unwrap()))
             .collect();
-        let surface = window.state.borrow().surface.id().protocol_id();
+        let state = window.state.borrow();
+        let surface = state.surface.id().protocol_id();
+        let viewport = state.viewport.as_ref().map(|v| v.id().protocol_id());
+        let mut destination = None;
         let (mut width, mut height, mut scale) = (0, 0, 1);
         let mut commits = Vec::new();
         let mut words = words.as_slice();
@@ -3111,10 +3139,19 @@ mod frame_tests {
                 (true, 1) => (width, height) = (message[3] as i32, message[4] as i32),
                 (true, 6) if width != 0 => commits.push((width, height, scale)),
                 (true, 8) => scale = message[2] as i32,
+                (false, 2) if viewport == Some(object) => {
+                    destination = Some((message[2] as i32, message[3] as i32));
+                }
                 _ => {}
             }
             words = rest;
         }
+        // Only the viewport keeps a scaled buffer at its logical size.
+        let logical = state.bounds.size.map(|v| f32::from(v) as i32);
+        assert_eq!(
+            destination,
+            viewport.map(|_| (logical.width, logical.height))
+        );
         commits
     }
 
@@ -3156,7 +3193,7 @@ mod frame_tests {
                 for resized in [false, true] {
                     let present = Rc::new(Cell::new(true));
                     let (window, connection, mut peer) =
-                        window_on_wire(cx, version, present.clone());
+                        window_on_wire(cx, version, false, present.clone());
                     let frame = |presents| {
                         present.set(presents);
                         window.frame_callback_fired(None);
@@ -3176,8 +3213,7 @@ mod frame_tests {
                         configure(&window, width, 401);
                     }
                     change_scale(&window, new);
-                    // Commits that attach nothing: an input region change,
-                    // the cover commit, and failed presents.
+                    // Commits that attach nothing: an input region change and failed presents.
                     window.surface().commit();
                     frame(false);
                     window.surface().commit();
@@ -3188,8 +3224,7 @@ mod frame_tests {
                     let commits = commits(&window, &connection, &mut peer);
                     let before = (601 * old, 401 * old, old);
                     let after = (width * new, 401 * new, new);
-                    let unattached = if resized { 5 } else { 4 };
-                    let mut expected = vec![before; 1 + unattached];
+                    let mut expected = vec![before; 1 + 4];
                     expected.extend([after; 2]);
                     assert_eq!(
                         commits, expected,
@@ -3204,7 +3239,7 @@ mod frame_tests {
     fn fractional_scaling_keeps_the_buffer_scale_at_one(cx: &gpui::TestAppContext) {
         for version in [5, 6] {
             let present = Rc::new(Cell::new(true));
-            let (window, connection, mut peer) = window_on_wire(cx, version, present.clone());
+            let (window, connection, mut peer) = window_on_wire(cx, version, true, present.clone());
             {
                 let mut state = window.state.borrow_mut();
                 let backend = state.surface.backend().clone();
@@ -3229,6 +3264,53 @@ mod frame_tests {
                 ],
                 "v{version}"
             );
+        }
+    }
+
+    #[gpui::test]
+    fn every_buffer_is_a_multiple_of_the_buffer_scale(cx: &gpui::TestAppContext) {
+        let present = |(viewporter, scale, width, height)| {
+            let (window, connection, mut peer) =
+                window_on_wire(cx, 6, viewporter, Rc::new(Cell::new(true)));
+            change_scale(&window, scale);
+            window.resize(size(px(width), px(height)));
+            window.frame_callback_fired(None);
+            WaylandWindowStatePtr::dispatch_native_frames(std::slice::from_ref(&window), || {});
+            commits(&window, &connection, &mut peer)
+        };
+        let cases = [
+            // The device limit isn't a multiple of 3.
+            ((false, 3, 6000., 400.), (16383, 1200, 3)),
+            ((true, 3, 6000., 400.), (16384, 1200, 1)),
+            // Client insets and requested sizes can be fractional.
+            ((false, 3, 600.5, 400.25), (1800, 1200, 3)),
+            ((true, 3, 600.5, 400.25), (1802, 1201, 1)),
+            ((false, 2, 0.2, 400.), (2, 800, 2)),
+            // Even one logical pixel is over the limit.
+            ((false, 20000, 600., 400.), (16384, 16384, 16384)),
+        ];
+        assert_eq!(
+            cases.map(|(case, _)| present(case)),
+            cases.map(|(_, expected)| vec![expected])
+        );
+    }
+
+    #[test]
+    fn scaled_buffers_fit_the_limit_and_keep_whole_logical_pixels() {
+        for limit in 1..=24 {
+            for scale in 1..=30 {
+                for pixels in -1..=80 {
+                    let (buffer, buffer_scale) =
+                        scaled_buffer(size(DevicePixels(pixels), DevicePixels(1)), scale, limit);
+                    for buffer in [buffer.width.0, buffer.height.0] {
+                        assert!((1..=limit).contains(&buffer) && buffer % buffer_scale == 0);
+                    }
+                    assert_eq!(buffer_scale, scale.min(limit));
+                    // Nothing larger fits, so no resolution is lost.
+                    let largest = pixels.min(limit).max(buffer_scale);
+                    assert!(largest - buffer.width.0 < buffer_scale);
+                }
+            }
         }
     }
 }
