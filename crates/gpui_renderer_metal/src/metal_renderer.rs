@@ -376,7 +376,15 @@ impl MetalRenderer {
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
-        let command_queue = device.newCommandQueue().context("creating command queue")?;
+        // wgpu-hal 31's Metal backend can hold 4096 unsubmitted buffers.
+        // Keep Metal's default 64 slots for GPUI beyond that limit, or
+        // commandBuffer can block before wgpu has a chance to submit.
+        let command_queue = if cfg!(feature = "wgpu") {
+            device.newCommandQueueWithMaxCommandBufferCount(4096 + 64)
+        } else {
+            device.newCommandQueue()
+        }
+        .context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
         #[expect(
             clippy::arc_with_non_send_sync,
@@ -485,21 +493,27 @@ impl MetalRenderer {
     /// them. A canvas that could not be painted has no texture, so draws nothing.
     #[cfg(feature = "wgpu")]
     fn paint_canvases(&mut self, canvases: &[GpuCanvas]) {
+        let mut targets = std::mem::take(&mut self.canvases);
         let result = if canvases.is_empty() {
-            self.canvases.clear();
+            targets.clear();
             self.canvas_device.as_ref().map_or(Ok(()), |gpu| gpu.poll())
         } else {
-            self.canvas_device().map(drop).and_then(|()| {
-                let gpu = self.canvas_device.as_ref().context("canvas device")?;
-                let targets = &mut self.canvases;
+            self.canvas_device().and_then(|gpu| {
                 gpu.submit(|encoder| {
-                    paint_frame(targets, canvases, gpu, gpu.device(), gpu.queue(), encoder)
+                    paint_frame(
+                        &mut targets,
+                        canvases,
+                        gpu,
+                        gpu.device(),
+                        gpu.queue(),
+                        encoder,
+                    )
                 })
             })
         };
-        if let Err(error) = result {
-            self.canvases.clear();
-            log::error!("painting GPU canvases: {error:#}");
+        match result {
+            Ok(()) => self.canvases = targets,
+            Err(error) => log::error!("painting GPU canvases: {error:#}"),
         }
     }
 

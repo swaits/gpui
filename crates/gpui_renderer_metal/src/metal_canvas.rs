@@ -2,7 +2,7 @@
 //!
 //! [`MetalCanvasDevice`] is a wgpu device and queue built on the renderer's
 //! own `MTLDevice` and `MTLCommandQueue`, so wgpu and GPUI submit to one queue.
-//! A [`MetalCanvas`] owns one Metal texture, wrapped for wgpu without a copy.
+//! A [`MetalCanvas`] retains the Metal texture of a wgpu view without a copy.
 //!
 //! Synchronization: the texture is allocated by Metal with the default
 //! (tracked) hazard mode, and both sides commit to the same queue. Metal
@@ -10,16 +10,17 @@
 //! one queue by commit order, so a GPUI frame committed after
 //! [`MetalCanvas::render`] reads what wgpu wrote, and a wgpu write committed
 //! after a GPUI frame waits for that frame's read. Neither side waits on the CPU.
+//!
+//! Metal samples outside wgpu's initialization tracking. The one-time clear
+//! requires a private encoder and color view, with every paint pass storing
+//! its result. Replacing the encoder or discarding the attachment breaks it.
 
 use crate::canvas_frame::{CanvasTexture, clear};
 use anyhow::{Context as _, Result};
 use gpui::{DevicePixels, Size};
 use objc2::{Message as _, rc::Retained, runtime::ProtocolObject};
-use objc2_metal::{
-    MTLCommandQueue, MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
-    MTLTextureType, MTLTextureUsage,
-};
-use wgpu::hal::metal as hal_metal;
+use objc2_metal::{MTLCommandQueue, MTLDevice, MTLTexture};
+use wgpu::hal::{Adapter as _, Queue as _, metal as hal_metal};
 
 /// The format of every canvas texture, the one `wgpu_canvas` callbacks build for.
 /// The renderer blends it as straight (not premultiplied) alpha.
@@ -29,7 +30,6 @@ pub const CANVAS_FORMAT: wgpu::TextureFormat = gpui_renderer_wgpu::CANVAS_FORMAT
 pub struct MetalCanvasDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    metal_device: Retained<ProtocolObject<dyn MTLDevice>>,
 }
 
 impl MetalCanvasDevice {
@@ -63,42 +63,33 @@ impl MetalCanvasDevice {
                 wgpu::Instance::from_hal::<hal_metal::Api>(metal)
             }
         };
-        let registry_id = metal_device.registryID();
+        anyhow::ensure!(
+            std::ptr::eq(&*command_queue.device(), metal_device),
+            "the Metal queue belongs to another device"
+        );
         let adapter = gpui::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
             .into_iter()
             .find(|adapter| {
                 // SAFETY: The hal adapter is only read, while `adapter` is alive.
                 unsafe { adapter.as_hal::<hal_metal::Api>() }
-                    .is_some_and(|hal| hal.raw_device().registryID() == registry_id)
+                    .is_some_and(|hal| std::ptr::eq(hal.raw_device(), metal_device))
             })
             .context("finding the wgpu Metal adapter of GPUI's device")?;
         let features = wgpu::Features::empty();
         let limits = adapter.limits();
-        // SAFETY: The device and queue are live and retained by the wrappers, and the
-        // queue was created by this device. wgpu only commits command buffers to the
-        // queue, which Metal allows from any thread alongside GPUI's own commits.
+        // SAFETY: Open this exact adapter with its advertised limits and no
+        // extra features. This preserves strict mode on the simulator. Replace
+        // only the unused queue, retaining GPUI's queue on the same device.
         let open = unsafe {
-            wgpu::hal::OpenDevice::<hal_metal::Api> {
-                // device_from_raw discards the instance flags. Open the matching adapter
-                // with its advertised limits so strict mode suppresses the probe. The
-                // temporary queue is unused. GPUI's retained queue orders both renderers.
-                #[cfg(all(target_os = "ios", target_abi = "sim"))]
-                device: {
-                    use wgpu::hal::Adapter as _;
-                    adapter
-                        .as_hal::<hal_metal::Api>()
-                        .context("accessing the simulator's Metal adapter")?
-                        .open(features, &limits, &wgpu::MemoryHints::default())?
-                        .device
-                },
-                #[cfg(not(all(target_os = "ios", target_abi = "sim")))]
-                device: hal_metal::Device::device_from_raw(
-                    metal_device.retain(),
-                    features,
-                    &limits,
-                ),
-                queue: hal_metal::Queue::queue_from_raw(command_queue.retain(), 1.0),
-            }
+            let mut open = adapter
+                .as_hal::<hal_metal::Api>()
+                .context("accessing the Metal adapter")?
+                .open(features, &limits, &wgpu::MemoryHints::default())?;
+            open.queue = hal_metal::Queue::queue_from_raw(
+                command_queue.retain(),
+                open.queue.get_timestamp_period(),
+            );
+            open
         };
         // SAFETY: `open` was made for `adapter`'s device with the features and limits
         // requested here.
@@ -118,11 +109,7 @@ impl MetalCanvasDevice {
         device.on_uncaptured_error(std::sync::Arc::new(|error: wgpu::Error| {
             log::error!("wgpu canvas: {error}")
         }));
-        Ok(Self {
-            device,
-            queue,
-            metal_device: metal_device.retain(),
-        })
+        Ok(Self { device, queue })
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -143,11 +130,12 @@ impl MetalCanvasDevice {
                 label: Some("gpui metal canvas"),
             });
         record(&mut encoder);
-        self.queue.submit([encoder.finish()]);
+        let submission = self.queue.submit([encoder.finish()]);
         // Ready at once on native wgpu.
         if let Some(error) = gpui::block_on(scope.pop()) {
             anyhow::bail!("wgpu canvas commands: {error}");
         }
+        submission.context("wgpu rejected the Metal canvas submission")?;
         self.poll()
     }
 
@@ -165,7 +153,7 @@ struct Target {
     metal: Retained<ProtocolObject<dyn MTLTexture>>,
     view: wgpu::TextureView,
     depth_stencil: Option<wgpu::TextureView>,
-    _texture: wgpu::Texture,
+    device: wgpu::Device,
 }
 
 /// One texture that wgpu draws into and the Metal renderer composites.
@@ -195,14 +183,17 @@ impl MetalCanvas {
             wgpu::TextureFormat,
         ),
     ) -> Result<()> {
-        let new_target = self.resize(gpu, size)?;
-        let (view, _) = self.attachments().context("canvas target")?;
+        let mut canvas = std::mem::take(self);
+        let new_target = canvas.resize(gpu, size)?;
+        let (view, _) = canvas.attachments().context("canvas target")?;
         gpu.submit(|encoder| {
             if new_target {
                 clear(encoder, view);
             }
             paint(&gpu.device, &gpu.queue, encoder, view, size, CANVAS_FORMAT);
-        })
+        })?;
+        *self = canvas;
+        Ok(())
     }
 
     /// The Metal texture to composite, once [`Self::render`] has run.
@@ -218,71 +209,35 @@ impl MetalCanvas {
             "canvas size {width}x{height} is outside 1..={max}"
         );
         let (width, height) = (width as u32, height as u32);
-        let descriptor = MTLTextureDescriptor::new();
-        // SAFETY: Both dimensions are within 1..=max_texture_dimension_2d.
-        unsafe {
-            descriptor.setWidth(width as usize);
-            descriptor.setHeight(height as usize);
-        }
-        descriptor.setTextureType(MTLTextureType::Type2D);
-        descriptor.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
-        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-        descriptor.setStorageMode(MTLStorageMode::Private);
-        let metal = gpu
-            .metal_device
-            .newTextureWithDescriptor(&descriptor)
-            .context("allocating canvas texture")?;
-        // SAFETY: `metal` is a live 2D, single-level, single-layer RGBA8Unorm texture of
-        // `width` by `height`, matching both the hal description and `descriptor`.
-        let hal_texture = unsafe {
-            hal_metal::Device::texture_from_raw(
-                metal.clone(),
-                CANVAS_FORMAT,
-                MTLTextureType::Type2D,
-                1,
-                1,
-                wgpu::hal::CopyExtent {
-                    width,
-                    height,
-                    depth: 1,
-                },
-                None,
-            )
-        };
-        let extent = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        // SAFETY: The hal texture was created from this device as `descriptor` says, its
-        // usages are those of the Metal texture, and it is marked uninitialized so wgpu
-        // clears it before any read.
-        let texture = unsafe {
-            gpu.device.create_texture_from_hal::<hal_metal::Api>(
-                hal_texture,
-                &wgpu::TextureDescriptor {
-                    label: Some("gpui metal canvas"),
-                    size: extent,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: CANVAS_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                },
-                wgpu::TextureUses::UNINITIALIZED,
-                false,
-            )
-        };
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpui metal canvas"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: CANVAS_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        // SAFETY: RGBA8 is single-plane. Retain its tracked, shader-readable
+        // texture under the guard, never destroy it, and sample only on the
+        // shared queue after a successful submit. The view owns the wgpu texture.
+        let metal = unsafe { texture.as_hal::<hal_metal::Api>() }
+            .context("accessing the canvas texture")?
+            .raw_handle()
+            .retain();
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Ok(Target {
             size,
             metal,
             view,
             depth_stencil: None,
-            _texture: texture,
+            device: gpu.device.clone(),
         })
     }
 }
@@ -294,7 +249,7 @@ impl CanvasTexture for MetalCanvas {
         if self
             .target
             .as_ref()
-            .is_some_and(|target| target.size == size)
+            .is_some_and(|target| target.size == size && target.device == gpu.device)
         {
             return Ok(false);
         }
@@ -315,7 +270,10 @@ mod tests {
     use super::*;
     use crate::metal_renderer::MetalRenderer;
     use gpui::{BgraImage, Bounds, ContentMask, Corners, ScaledPixels, point, size};
-    use objc2_metal::MTLCommandBuffer as _;
+    use objc2_metal::{
+        MTLCommandBuffer as _, MTLHazardTrackingMode, MTLResource as _, MTLStorageMode,
+        MTLTextureUsage,
+    };
 
     const SIDE: i32 = 16;
 
@@ -437,6 +395,16 @@ mod tests {
             clear_to(wgpu::Color::RED),
         )?;
         let texture = canvas.metal_texture().context("texture")?.retain();
+        assert_eq!(texture.storageMode(), MTLStorageMode::Private);
+        assert_ne!(
+            texture.hazardTrackingMode(),
+            MTLHazardTrackingMode::Untracked
+        );
+        assert!(
+            texture
+                .usage()
+                .contains(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget)
+        );
         let (first, first_target) =
             renderer.commit_canvases(side(), &[(&texture, full(), mask, radii, 1.0)])?;
 
@@ -526,6 +494,110 @@ mod tests {
             assert!(canvas.render(gpu, bad, |_, _, _, _, _, _| {}).is_err());
         }
         assert!(canvas.metal_texture().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn forty_eight_one_pass_canvases_fit_in_one_submission() -> Result<()> {
+        use gpui::{
+            AppContext as _, Context, HeadlessAppContext, IntoElement, NoopTextSystem,
+            ParentElement as _, Render, Styled as _, Window, div, px,
+        };
+        use std::sync::Arc;
+
+        struct Grid;
+        impl Render for Grid {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().children((0..48usize).map(|i| {
+                    gpui_renderer_wgpu::wgpu_canvas(("cell", i), |frame| {
+                        clear_to(wgpu::Color::RED)(
+                            frame.device,
+                            frame.queue,
+                            frame.encoder,
+                            frame.target,
+                            frame.size,
+                            CANVAS_FORMAT,
+                        );
+                    })
+                    .absolute()
+                    .left(px((i % 8 * 16) as f32))
+                    .top(px((i / 8 * 16) as f32))
+                    .w(px(16.))
+                    .h(px(16.))
+                }))
+            }
+        }
+
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(NoopTextSystem::new()),
+            Arc::new(()),
+            || Ok(Some(Box::new(crate::MetalHeadlessRenderer::new()?) as _)),
+        );
+        let window = cx.open_window(size(px(128.), px(96.)), |_, cx| cx.new(|_| Grid))?;
+        cx.simulate_window_scale_factor_change(window.into(), 1.);
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        let image = cx.capture_screenshot(window.into())?;
+        for i in 0..48 {
+            let offset = (i / 8 * 16 + 8) * 128 + i % 8 * 16 + 8;
+            assert_eq!(image.pixels()[offset], [0, 0, 255, 255], "canvas {i}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn destroyed_device_rejects_submission_and_drops_cached_target() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let gpu = renderer.canvas_device()?;
+        let mut canvas = MetalCanvas::new();
+        canvas.render(gpu, side(), clear_to(wgpu::Color::RED))?;
+        let result = canvas.render(gpu, side(), |device, _, _, _, _, _| device.destroy());
+        assert!(result.is_err());
+        assert!(canvas.metal_texture().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn panic_and_validation_error_drop_cached_target() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let gpu = renderer.canvas_device()?;
+        let mut canvas = MetalCanvas::new();
+        canvas.render(gpu, side(), clear_to(wgpu::Color::RED))?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            canvas.render(gpu, side(), |_, _, _, _, _, _| panic!("paint"))
+        }));
+        assert!(result.is_err());
+        assert!(canvas.metal_texture().is_none());
+        canvas.render(gpu, side(), clear_to(wgpu::Color::RED))?;
+        // This fails validation independently of the valid command buffer.
+        let result = canvas.render(gpu, side(), |device, _, _, _, _, _| {
+            let _ = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 4,
+                usage: wgpu::BufferUsages::empty(),
+                mapped_at_creation: false,
+            });
+        });
+        assert!(result.is_err());
+        assert!(canvas.metal_texture().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn switching_devices_reallocates_even_at_the_same_size() -> Result<()> {
+        let mut first = MetalRenderer::new_headless(Default::default())?;
+        let mut second = MetalRenderer::new_headless(Default::default())?;
+        let mut canvas = MetalCanvas::new();
+        canvas.render(first.canvas_device()?, side(), clear_to(wgpu::Color::RED))?;
+        let old = canvas.metal_texture().context("first texture")?.retain();
+        canvas.render(second.canvas_device()?, side(), |_, _, _, _, _, _| {})?;
+        let texture = canvas.metal_texture().context("second texture")?;
+        assert!(!ptr_eq(&old, texture));
+        let mask = ContentMask { bounds: full() };
+        let (frame, target) =
+            second.commit_canvases(side(), &[(texture, full(), mask, Corners::default(), 1.0)])?;
+        frame.waitUntilCompleted();
+        let image = crate::metal_renderer::read_target(&target)?;
+        assert_near(&image, [0, 0, 0, 0], (8, 8));
         Ok(())
     }
 
