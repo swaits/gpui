@@ -29,6 +29,7 @@ use crate::directx_renderer::DirectXRendererDevices;
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{DevicePixels, GpuCanvas, Size};
 use gpui_renderer_wgpu::{CANVAS_FORMAT, CanvasTargets, canvas_size, clear_canvas};
+use parking_lot::ReentrantMutex;
 use windows::{
     Win32::{
         Foundation::{GENERIC_ALL, HANDLE, LUID},
@@ -55,6 +56,11 @@ use windows::{
 
 use wgpu::hal::api::Dx12;
 
+/// Serializes canvas batches from renderers on different threads, on WARP only. WARP crashes when
+/// two D3D12 queues execute draws at once: <https://github.com/gfx-rs/wgpu/issues/11159>.
+/// Reentrant because a canvas callback may draw another window.
+static WARP_BATCH: ReentrantMutex<()> = ReentrantMutex::new(());
+
 /// A fence created on the DX12 device and opened on the D3D11 device.
 struct SharedFence {
     d3d12: ID3D12Fence,
@@ -75,6 +81,8 @@ pub(crate) struct WgpuInterop {
     read: SharedFence,
     written_value: u64,
     read_value: u64,
+    /// The adapter is WARP, Windows' software rasterizer.
+    is_warp: bool,
 }
 
 /// The renderer's interop: created on the first canvas, and disabled if initialization fails.
@@ -163,6 +171,7 @@ impl WgpuInterop {
             })
             .map(|i| adapters.swap_remove(i))
             .context("no DX12 adapter matches the D3D11 adapter")?;
+        let is_warp = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
         let (device12, queue) = ready(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("gpui_wgpu_canvas"),
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
@@ -196,6 +205,7 @@ impl WgpuInterop {
             read,
             written_value: 0,
             read_value: 0,
+            is_warp,
             targets: CanvasTargets::default(),
         })
     }
@@ -210,6 +220,8 @@ impl WgpuInterop {
         {
             self.targets.clear();
         } else {
+            // Callbacks can submit too, so hold this from the first callback to the last submit.
+            let _batch = self.is_warp.then(|| WARP_BATCH.lock());
             self.read_value += 1;
             // SAFETY: both views refer to the same live fence. Flush the signal after
             // earlier reads before queuing a wait on the borrowed DX12 queue.
