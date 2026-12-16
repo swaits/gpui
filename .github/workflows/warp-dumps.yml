@@ -1,0 +1,73 @@
+name: WARP crash stacks
+on:
+  push:
+    branches: [wgpu-canvas-validation]
+permissions:
+  contents: read
+jobs:
+  dumps:
+    if: github.repository == 'swaits/gpui'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-setup
+      - name: Keep crash dumps
+        shell: pwsh
+        run: |
+          $d = "$env:RUNNER_TEMP\dumps"; New-Item -ItemType Directory -Force $d | Out-Null
+          "DUMPS=$d" >> $env:GITHUB_ENV
+          $k = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Force $k | Out-Null
+          New-ItemProperty $k DumpFolder -Value $d -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty $k DumpType -Value 2 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty $k DumpCount -Value 10 -PropertyType DWord -Force | Out-Null
+      - name: Compare lock scopes
+        shell: bash
+        run: |
+          python - <<'PYCODE'
+          from pathlib import Path
+          def subst(path, a, b, n=1):
+              s = path.read_text(encoding='utf-8'); assert s.count(a) == n, (s.count(a), a)
+              path.write_text(s.replace(a, b), encoding='utf-8')
+          d = Path('crates/gpui_renderer_d3d11/src/wgpu_interop.rs'); h = d.with_name('headless.rs')
+          on = lambda *k: '(' + ' || '.join(f'std::env::var("WARP_LOCK").as_deref() == Ok("{x}")' for x in k) + ')'
+          subst(d, 'self.is_warp.then(|| WARP_BATCH.lock())', f'(self.is_warp && {on("batch","idle")}).then(|| WARP_BATCH.lock())')
+          subst(d, '            self.targets = targets;\n        }', f'            self.targets = targets;\n            if {on("idle")} {{ self.device.poll(wgpu::PollType::wait_indefinitely())?; }}\n        }}')
+          subst(d, 'static WARP_BATCH', 'pub(crate) static WARP_BATCH')
+          subst(h, '        self.render(scene, size)?;\n        self.renderer\n            .read_render_target', f'        let _frame = {on("frame")}.then(|| crate::wgpu_interop::WARP_BATCH.lock());\n        self.render(scene, size)?;\n        self.renderer\n            .read_render_target')
+          PYCODE
+          python -u - <<'PYCODE'
+          import json, os, subprocess, pathlib
+          cmd = 'cargo test --locked -p gpui_platform --features wgpu,test-support --test wgpu_canvas --no-run --message-format=json-render-diagnostics'.split()
+          exe, = [x['executable'] for x in map(json.loads, subprocess.check_output(cmd, text=True).splitlines()) if x.get('executable') and x['target']['name'] == 'wgpu_canvas']
+          dumps = pathlib.Path(os.environ['DUMPS'])
+          for mode in ('batch', 'idle', 'frame', 'none'):
+              bad = other = 0
+              for i in range(100):
+                  p = subprocess.run([exe], capture_output=True, text=True, errors='replace', timeout=120, env=os.environ | {'WARP_LOCK': mode})
+                  code = p.returncode & 0xffffffff
+                  if code == 0xc0000005:
+                      bad += 1
+                      for f in dumps.glob('wgpu_canvas*.dmp'):
+                          n = len(list(dumps.glob(mode + '-*')))
+                          if n < 2: f.rename(dumps / f'{mode}-{n}.dmp')
+                          else: f.unlink()
+                  elif code: other += 1; print(hex(code), p.stdout[-1500:], p.stderr[-1500:])
+              print(f'RESULT {mode}: {bad} access violations, {other} other failures in 100 runs', flush=True)
+          PYCODE
+      - name: Print the stacks of every thread at each crash
+        if: always()
+        shell: pwsh
+        run: |
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          Test-Path $cdb
+          foreach ($f in Get-ChildItem "$env:DUMPS\*.dmp") {
+            Write-Host "STACKS $($f.Name)"
+            & $cdb -z $f.FullName -y 'srv*C:\symbols*https://msdl.microsoft.com/download/symbols' -c '.ecxr; r; k 30; .echo ALLTHREADS; ~*k 30; q' | Select-Object -Last 420
+          }
